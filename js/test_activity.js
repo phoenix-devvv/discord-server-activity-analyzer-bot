@@ -75,6 +75,80 @@ assert.ok(rows.every((r) => r.active_members >= 1));
 // Voice leave with no open session must not crash
 assert.equal(store.logVoiceLeave(GUILD, 'nobody'), 0);
 
+// ---------- advanced v2 ----------
+const health = store.getHealth(GUILD, 30, 800);
+assert.deepEqual(Object.keys(health.components).sort(), ['activeRatio', 'activity', 'diversity', 'engagement', 'growth']);
+assert.equal(health.score, Math.round(Object.values(health.components).reduce((a, b) => a + b, 0)));
+assert.ok('ABCDF'.includes(health.grade) && health.score >= 0 && health.score <= 100);
+assert.equal(health.activeRatioPct, 0.4); // 3 of 800
+
+const trend = store.getTrend(GUILD, 30);
+assert.equal(trend.daily.length, 30);
+assert.equal(trend.daily.reduce((a, d) => a + d.messages, 0), 100);
+assert.equal(trend.movingAverage.length, 30);
+assert.ok(trend.forecastNext7Days >= 0);
+assert.ok(trend.peakDay.messages >= trend.quietestDay.messages);
+
+const streaks = store.getStreaks(GUILD, 30, 3);
+assert.equal(streaks.length, 3);
+assert.equal(streaks[0].longestStreak, 10);
+assert.ok(streaks.every((s) => s.activeDays === 10));
+
+const eng = store.getEngagement(GUILD, 30, 800);
+assert.equal(eng.reactionsPerMessage, 0.12);
+assert.equal(eng.messagesPerActiveMember, 33.3);
+assert.equal(eng.activeRatioPct, 0.4);
+
+const voiceTop = store.getVoiceTop(GUILD, 30, 10);
+assert.equal(voiceTop[0].username, 'Bob');
+assert.equal(voiceTop[0].voiceMinutes, 60);
+const reactTop = store.getReactionsTop(GUILD, 30, 10);
+assert.deepEqual(reactTop.members[0], { userId: 'u1', username: 'Alice', reactions: 12 });
+assert.deepEqual(reactTop.emojis[0], { emoji: '❤️', count: 12 });
+
+const dead = store.getDeadChannels(GUILD, 30, [
+  { id: 'c1', name: 'general' }, { id: 'c2', name: 'memes' }, { id: 'c3', name: 'announcements' },
+]);
+assert.deepEqual(dead.map((d) => d.channelName), ['announcements']);
+assert.equal(dead[0].messages, 0);
+
+const inactive = store.getInactiveMembers(GUILD, 30, [
+  { id: 'u1', username: 'Alice' }, { id: 'u2', username: 'Bob' },
+  { id: 'u3', username: 'Cara' }, { id: 'u4', username: 'Dan' },
+  { id: 'u5', username: 'Eve' },
+]);
+assert.equal(inactive.inactiveMembers, 2);
+assert.equal(inactive.inactivePct, 40);
+assert.deepEqual(inactive.sample.map((m) => m.username), ['Dan', 'Eve']);
+
+const ret = store.getRetention(GUILD, 30);
+assert.equal(ret.joins, 1);
+assert.equal(ret.retained, 0);
+assert.equal(ret.retentionPct, 0);
+
+const seg = store.getSegments(GUILD, 30, 800);
+assert.equal(seg.regular, 3);
+assert.equal(seg.power, 0);
+assert.equal(seg.casual, 0);
+assert.equal(seg.silent, 797);
+assert.equal(seg.active, 3);
+
+const bundle = store.getDashboardBundle(GUILD, 30, 800);
+assert.equal(bundle.overview.messages, 100);
+assert.equal(bundle.daily.length, 10);
+assert.equal(bundle.members.length, 3);
+assert.equal(bundle.health.score, health.score);
+assert.equal(bundle.segments.silent, 797);
+
+// Second guild: retention with a joiner who posts 2 hours later
+store.logMemberEvent('456', 'n1', 'NewPoster', 'join', new Date(now - 24 * 60 * 60 * 1000).toISOString());
+store.logMessage({ guildId: '456', channelId: 'c1', channelName: 'general', userId: 'n1', username: 'NewPoster', ts: new Date(now - 22 * 60 * 60 * 1000).toISOString() });
+const ret2 = store.getRetention('456', 30);
+assert.equal(ret2.retained, 1);
+assert.equal(ret2.retentionPct, 100);
+assert.equal(ret2.medianHoursToFirstPost, 2);
+
 console.log('ALL TESTS PASS');
 console.log(`overview: ${ov.messages} msgs, ${ov.activeMembers} active, ${ov.voiceMinutes} voice min, top=${ov.topMember}`);
+console.log(`health: ${health.score}/100 grade ${health.grade}, trend forecast next 7d ~${trend.forecastNext7Days} msgs`);
 store.close();

@@ -2,11 +2,11 @@
 
 The same bot as the Python version in the repo root, written in JavaScript with discord.js v14. Pick the language you prefer — run one or the other, not both at the same time with the same token, or they will both count the same messages.
 
-Python is in the repo root (`bot.py`, `activity.py`). This JS version is in `js/` and mirrors it exactly: same 8 commands, same SQLite tables, same numbers.
+Python is in the repo root (`bot.py`, `activity.py`). This JS version is in `js/` and mirrors it exactly: same 19 commands, same SQLite tables, same numbers.
 
 ## Commands
 
-Same as Python: `/activity`, `/top`, `/channels`, `/heatmap`, `/member`, and mod-only `/activity_scan`, `/activity_report`, `/activity_export`. See the root README for what each one shows. `days` is 7, 14, 30 or 90, default 30.
+Same as Python: `/activity`, `/top`, `/channels`, `/heatmap`, `/member`, mod-only `/activity_scan`, `/activity_report`, `/activity_export`, plus advanced v2: `/health`, `/trend`, `/streaks`, `/engagement`, `/voice_top`, `/reactions_top`, `/dead_channels`, `/inactive` (mod), `/retention`, `/segments`, `/dashboard_export` (mod). See the root README for what each one shows. `days` is 7, 14, 30 or 90, default 30.
 
 ## Setup
 
@@ -57,9 +57,9 @@ node --check bot.js activity.js config.js
 node test_activity.js
 # must print ALL TESTS PASS
 ```
-The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves and the CSV export — the same test as Python.
+The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves, the CSV export, and the advanced v2 features (health, trend, streaks, engagement, leaderboards, dead channels, inactive, retention, segments, dashboard bundle) — the same test and same numbers as Python.
 
 ## Safety
 - **Never share your bot token.** If it leaks, reset it in the Developer Portal immediately.
-- Only mods (Manage Messages) can use `/activity_scan`, `/activity_report` and `/activity_export`.
+- Only mods (Manage Messages) can use `/activity_scan`, `/activity_report`, `/activity_export`, `/inactive` and `/dashboard_export`.
 - Data stays local in `server_activity.db` — delete that file to wipe the history.

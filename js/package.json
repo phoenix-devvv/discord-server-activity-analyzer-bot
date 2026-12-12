@@ -1,1 +1,17 @@
-{"dependencies":{"discord.js":"^14.16.3","dotenv":"^16.4.5"},"description":"Discord Server Activity Analyzer Bot (JavaScript / discord.js) — live /activity, /top, /channels, /heatmap and /member commands","engines":{"node":">=22.5.0"},"main":"bot.js","name":"discord-server-activity-analyzer-bot-js","scripts":{"start":"node bot.js","test":"node test_activity.js"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5"
+  },
+  "description": "Discord Server Activity Analyzer Bot (JavaScript / discord.js) \u2014 live /activity, /top, /channels, /heatmap and /member commands",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "bot.js",
+  "name": "discord-server-activity-analyzer-bot-js",
+  "scripts": {
+    "start": "node bot.js",
+    "test": "node test_activity.js"
+  },
+  "version": "2.0.0"
+}

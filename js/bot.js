@@ -1,6 +1,6 @@
 /**
  * Discord Server Activity Analyzer Bot - JS version (discord.js v14)
- * Mirrors bot.py exactly: same 8 slash commands, same tracking, same SQLite data.
+ * Mirrors bot.py exactly: same slash commands, same tracking, same SQLite data.
  *
  * Commands:
  *  /activity [days] - overview embed
@@ -11,6 +11,10 @@
  *  /activity_scan [limit] - mod only, backfill from channel history
  *  /activity_report [days] [channel] - mod only, post a summary embed
  *  /activity_export [days] - mod only, daily CSV as a file
+ * Advanced v2:
+ *  /health, /trend, /streaks, /engagement, /voice_top, /reactions_top,
+ *  /dead_channels, /inactive (mod), /retention, /segments,
+ *  /dashboard_export (mod, JSON bundle for the web dashboard)
  *
  * Setup: see README.md in this folder. Needs Message Content + Server
  * Members + Voice States intents, and a token in .env. Never share it.
@@ -43,6 +47,13 @@ function deltaText(delta) {
 
 function fmt(n) { return Number(n).toLocaleString('en-US'); }
 
+function sparkline(values) {
+  const blocks = '▁▂▃▄▅▆▇█';
+  const peak = Math.max(...values, 0);
+  if (!values.length || peak === 0) return blocks[0].repeat(values.length);
+  return values.map((v) => blocks[Math.min(7, Math.floor((v / peak) * 7.999))]).join('');
+}
+
 const commands = [
   new SlashCommandBuilder().setName('activity').setDescription('Server activity overview for the last 7, 14, 30 or 90 days')
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days (7, 14, 30 or 90)')),
@@ -62,6 +73,29 @@ const commands = [
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days'))
     .addChannelOption((o) => o.setName('channel').setDescription('Channel to post in (optional)')),
   new SlashCommandBuilder().setName('activity_export').setDescription('Download a daily activity CSV (mod only)')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('health').setDescription('Server health score 0-100 with grade and tips')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('trend').setDescription('Daily activity trend, spikes and 7-day forecast')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('streaks').setDescription('Longest and current active-day streaks')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days'))
+    .addIntegerOption((o) => o.setName('limit').setDescription('How many members to show (max 20)')),
+  new SlashCommandBuilder().setName('engagement').setDescription('Engagement ratios and most engaging channels')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('voice_top').setDescription('Voice activity leaderboard')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('reactions_top').setDescription('Reactions leaderboard and top emojis')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('dead_channels').setDescription('Zero or low-activity channels to revive or remove')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('inactive').setDescription('Members with no messages in the period (mod only)')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('retention').setDescription('New joiners who posted, and time to first post')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('segments').setDescription('Power, regular, casual and silent member segments')
+    .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('dashboard_export').setDescription('Download a JSON bundle for the web dashboard (mod only)')
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
 ].map((c) => c.toJSON());
 
@@ -256,6 +290,105 @@ client.on('interactionCreate', async (interaction) => {
       const csv = ['day,messages,active_members', ...rows.map((r) => `${r.day},${r.messages},${r.active_members}`)].join('\n');
       const file = new AttachmentBuilder(Buffer.from(csv, 'utf-8'), { name: `activity-${days}d.csv` });
       await interaction.reply({ content: `Daily activity for the last ${days} days (${rows.length} days):`, files: [file], ephemeral: true });
+    } else if (interaction.commandName === 'health') {
+      const total = interaction.guild?.memberCount || null;
+      const d = store.getHealth(guildId, days, total);
+      const labels = { activity: 'Activity volume', activeRatio: 'Active ratio', growth: 'Growth', diversity: 'Channel diversity', engagement: 'Engagement' };
+      const embed = new EmbedBuilder()
+        .setTitle(`🩺 Server health — ${d.score}/100 (Grade ${d.grade})`)
+        .setDescription(`Last ${days} days · ${d.messagesPerDay} msgs/day${d.activeRatioPct !== null ? ` · ${d.activeRatioPct}% of members active` : ''}`)
+        .setColor(d.score >= 55 ? 0x57f287 : 0xfee75c)
+        .addFields(Object.entries(labels).map(([key, label]) => ({ name: label, value: `${bar(d.components[key], 20)} ${d.components[key]}/20`, inline: false })));
+      if (d.tips.length) embed.addFields({ name: '💡 Improve it', value: d.tips.map((t) => `• ${t}`).join('\n').slice(0, 1000), inline: false });
+      await interaction.reply({ embeds: [embed] });
+    } else if (interaction.commandName === 'trend') {
+      const d = store.getTrend(guildId, days);
+      const lines = [`**📈 Trend — last ${days} days**\n`, `\`${sparkline(d.daily.map((x) => x.messages))}\``,
+        `Average: **${d.meanPerDay} msgs/day** · ${deltaText(d.messagesDeltaPct)}`,
+        `Peak: **${d.peakDay.day}** (${fmt(d.peakDay.messages)} msgs) · Quietest: **${d.quietestDay.day}** (${fmt(d.quietestDay.messages)})`,
+        `Direction: **${d.slopePerDay >= 0 ? '+' : ''}${d.slopePerDay.toFixed(2)} msgs/day** · Forecast next 7 days: **~${fmt(d.forecastNext7Days)} msgs**`];
+      if (d.spikes.length) lines.push(`🔥 Spike days: ${d.spikes.slice(0, 5).map((s) => `${s.day} (${fmt(s.messages)})`).join(', ')}`);
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'streaks') {
+      const limit = Math.max(1, Math.min(interaction.options.getInteger('limit') ?? 10, 20));
+      const rows = store.getStreaks(guildId, days, limit);
+      if (!rows.length) { await interaction.reply({ content: 'No streaks yet. Run /activity_scan to backfill.', ephemeral: true }); return; }
+      const lines = [`**🔥 Activity streaks — last ${days} days**\n`];
+      rows.forEach((r, i) => lines.push(`${i + 1}. **${r.username}** — longest **${r.longestStreak} days**, current **${r.currentStreak}**, active ${r.activeDays} days`));
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'engagement') {
+      const total = interaction.guild?.memberCount || null;
+      const d = store.getEngagement(guildId, days, total);
+      const lines = [`**💡 Engagement — last ${days} days**\n`,
+        `Reactions per message: **${d.reactionsPerMessage}**`,
+        `Messages per active member: **${d.messagesPerActiveMember}**`,
+        `Voice minutes per active member: **${d.voiceMinutesPerActiveMember}**`];
+      if (d.activeRatioPct !== null) lines.push(`Active ratio: **${d.activeRatioPct}%** of members`);
+      if (d.channels.length) {
+        lines.push('\n**Most engaging channels (reactions per message):**');
+        d.channels.slice(0, 5).forEach((c) => lines.push(`• **#${c.channelName}** — ${c.reactionsPerMessage} (${c.reactions} reactions / ${c.messages} msgs)`));
+      }
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'voice_top') {
+      const rows = store.getVoiceTop(guildId, days, 10);
+      if (!rows.length) { await interaction.reply({ content: 'No voice activity tracked yet.', ephemeral: true }); return; }
+      const lines = [`**🎙️ Voice leaderboard — last ${days} days**\n`];
+      rows.forEach((r, i) => lines.push(`${i + 1}. **${r.username}** — ${fmt(r.voiceMinutes)} min (${r.sessions} sessions)`));
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'reactions_top') {
+      const d = store.getReactionsTop(guildId, days, 10);
+      if (!d.members.length) { await interaction.reply({ content: 'No reactions tracked yet.', ephemeral: true }); return; }
+      const lines = [`**❤️ Reactions leaderboard — last ${days} days**\n`];
+      d.members.forEach((r, i) => lines.push(`${i + 1}. **${r.username}** — ${fmt(r.reactions)} reactions given`));
+      if (d.emojis.length) lines.push(`\n**Top emojis:** ${d.emojis.slice(0, 10).map((e) => `${e.emoji} ×${e.count}`).join('  ')}`);
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'dead_channels') {
+      const all = interaction.guild ? [...interaction.guild.channels.cache.values()].filter((c) => c.isTextBased()).map((c) => ({ id: c.id, name: c.name })) : null;
+      const rows = store.getDeadChannels(guildId, days, all);
+      if (!rows.length) { await interaction.reply(`✅ No dead channels in the last ${days} days — every channel is active.`); return; }
+      const lines = [`**💀 Dead / quiet channels — last ${days} days (${rows.length})**\n`];
+      rows.slice(0, 20).forEach((r) => lines.push(`• **#${r.channelName}** — ${fmt(r.messages)} msgs (${r.sharePct}%)`));
+      lines.push('\nRevive them with a topic, merge them, or archive them.');
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'inactive') {
+      if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)) {
+        await interaction.reply({ content: 'You need Manage Messages to use this.', ephemeral: true });
+        return;
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const fetched = await interaction.guild.members.fetch();
+      const members = [...fetched.values()].filter((m) => !m.user.bot).map((m) => ({ id: m.id, username: String(m.user) }));
+      const d = store.getInactiveMembers(guildId, days, members, 20);
+      const lines = [`**😴 Inactive members — last ${days} days**\n`,
+        `**${fmt(d.inactiveMembers)} of ${fmt(d.totalMembers)}** members (${d.inactivePct}%) posted nothing. Active: ${fmt(d.activeMembers)}.`];
+      if (d.sample.length) lines.push(`\nSample: ${d.sample.slice(0, 20).map((m) => m.username).join(', ')}`);
+      await interaction.followUp({ content: lines.join('\n').slice(0, 2000), ephemeral: true });
+    } else if (interaction.commandName === 'retention') {
+      const d = store.getRetention(guildId, days);
+      if (!d.joins) { await interaction.reply({ content: `No joins tracked in the last ${days} days yet.`, ephemeral: true }); return; }
+      const lines = [`**🌱 New member retention — last ${days} days**\n`,
+        `Joined: **${d.joins}** · Posted at least once: **${d.retained}** (**${d.retentionPct}%**)`];
+      if (d.medianHoursToFirstPost !== null) lines.push(`Median time to first post: **${d.medianHoursToFirstPost} hours**`);
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'segments') {
+      const total = interaction.guild?.memberCount || null;
+      const d = store.getSegments(guildId, days, total);
+      const lines = [`**👥 Member segments — last ${days} days**\n`,
+        `⚡ Power (100+ msgs): **${d.power}** (${d.powerPct}%)`,
+        `💬 Regular (20–99): **${d.regular}** (${d.regularPct}%)`,
+        `👋 Casual (1–19): **${d.casual}** (${d.casualPct}%)`];
+      if (d.silent !== null) lines.push(`😴 Silent (0): **${d.silent}** (${d.silentPct}%)`);
+      lines.push(`\nActive: **${d.active}** of **${d.total}** members`);
+      await interaction.reply(lines.join('\n').slice(0, 2000));
+    } else if (interaction.commandName === 'dashboard_export') {
+      if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)) {
+        await interaction.reply({ content: 'You need Manage Messages to use this.', ephemeral: true });
+        return;
+      }
+      const total = interaction.guild?.memberCount || null;
+      const bundle = store.getDashboardBundle(guildId, days, total);
+      const file = new AttachmentBuilder(Buffer.from(JSON.stringify(bundle, null, 2), 'utf-8'), { name: `dashboard-bundle-${days}d.json` });
+      await interaction.reply({ content: `Dashboard bundle for the last ${days} days — upload it to the web dashboard analyzer:`, files: [file], ephemeral: true });
     }
   } catch (e) {
     console.error(e);
