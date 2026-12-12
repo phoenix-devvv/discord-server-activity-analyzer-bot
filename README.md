@@ -1,4 +1,4 @@
-# Discord Server Activity Analyzer Bot — v1
+# Discord Server Activity Analyzer Bot — v2
 
 A standalone Discord bot that lives in your server and answers activity questions in Discord — no uploaded export needed.
 
@@ -15,7 +15,7 @@ This repo has the same bot in **Python and JavaScript**. Run one, not both at th
 - **Python (this folder):** `bot.py` + `activity.py`, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py`
 - **JavaScript (`js/`):** `js/bot.js` + `js/activity.js`, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js`
 
-Both track the same events in the same SQLite tables and have the same 8 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+Both track the same events in the same SQLite tables and have the same 19 commands, so they give the same numbers. See `js/README.md` for the JS setup.
 
 ## Commands
 
@@ -29,6 +29,22 @@ Both track the same events in the same SQLite tables and have the same 8 command
 | `/activity_scan [limit]` | Mods (Manage Messages) | Backfill from recent channel history — use this first, the bot only counts messages sent after it joins |
 | `/activity_report [days] [channel]` | Mods | Post a summary embed to a channel |
 | `/activity_export [days]` | Mods | Daily activity CSV as a file (same format as the dashboard export) |
+
+### Advanced v2 commands
+
+| Command | Who | What it shows |
+|---|---|---|
+| `/health [days]` | Everyone | Server health score 0–100 with grade A–F, 5 components (activity, active ratio, growth, diversity, engagement) and improvement tips |
+| `/trend [days]` | Everyone | Daily sparkline, average, peak/quietest day, spike days, direction and a 7-day forecast |
+| `/streaks [days] [limit]` | Everyone | Longest and current consecutive-active-day streaks |
+| `/engagement [days]` | Everyone | Reactions per message, messages/voice per active member, most engaging channels |
+| `/voice_top [days]` | Everyone | Voice leaderboard: minutes and sessions |
+| `/reactions_top [days]` | Everyone | Reactions leaderboard + top emojis |
+| `/dead_channels [days]` | Everyone | Zero or low-activity channels to revive, merge or archive |
+| `/inactive [days]` | Mods | Members with no messages in the period, with % and a sample list |
+| `/retention [days]` | Everyone | New joiners who posted at least once, % retained, median time to first post |
+| `/segments [days]` | Everyone | Power (100+ msgs) / regular (20–99) / casual (1–19) / silent (0) member segments |
+| `/dashboard_export [days]` | Mods | JSON bundle (overview, daily, members, channels, heatmap, health, trend, segments, retention, streaks) for the web dashboard analyzer |
 
 `days` is 7, 14, 30 or 90 — anything else snaps to the nearest one. Default is 30.
 
@@ -75,12 +91,14 @@ Same as the Server Memory bot: copy this whole folder to the spare laptop, insta
 
 ## Files
 - `bot.py` — the bot, all slash commands + tracking events
-- `activity.py` — SQLite tracker + all aggregation (overview, top, channels, heatmap, member, export)
+- `activity.py` — SQLite tracker + all aggregation (overview, top, channels, heatmap, member, export, health, trend, streaks, engagement, retention, segments)
 - `config.py` — settings loaded from `.env`
 - `requirements.txt` — discord.py, python-dotenv
 - `.env.example` — config template (copy to `.env`, never commit `.env`)
 - `run.sh` / `run.bat` — one-command setup + run
 - `test_activity.py` — offline test, no token needed
+- `CHANGELOG.md` — version history
+- `js/` — the same bot in JavaScript (see `js/README.md`)
 - `server_activity.db` — created automatically on first run
 
 ## How to test it (without a token)
@@ -89,11 +107,11 @@ python3 -m py_compile bot.py activity.py config.py
 python3 test_activity.py
 # must print ALL TESTS PASS
 ```
-The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves and the CSV export.
+The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves, the CSV export, and the advanced v2 features (health score, trend forecast, streaks, engagement, voice/reactions leaderboards, dead channels, inactive members, retention, segments, dashboard bundle). The JS test checks the same numbers.
 
 ## Safety
 - **Never share your bot token.** Anyone with it can control your bot. If it leaks, reset it in the Developer Portal immediately.
 - Never put your token in chat, in a public repo, or in a screenshot.
-- Only mods (Manage Messages) can use `/activity_scan`, `/activity_report` and `/activity_export`.
+- Only mods (Manage Messages) can use `/activity_scan`, `/activity_report`, `/activity_export`, `/inactive` and `/dashboard_export`.
 - The bot only tracks your server, it does not share that data elsewhere.
 - All data is stored locally in `server_activity.db` — delete that file to wipe the history.

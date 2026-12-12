@@ -18,12 +18,26 @@ Slash commands:
 - /activity_report [days] - mod only: post a summary embed to a channel
 - /activity_export [days] - mod only: daily CSV export as a file
 
+Advanced v2:
+- /health [days] - server health score 0-100 with grade + tips
+- /trend [days] - daily sparkline, moving average, spikes, 7-day forecast
+- /streaks [days] - longest / current active-day streaks
+- /engagement [days] - reactions per message, per-member ratios, channel engagement
+- /voice_top [days] - voice leaderboard
+- /reactions_top [days] - reactions leaderboard + top emojis
+- /dead_channels [days] - zero / low-activity channels
+- /inactive [days] - mod only: members with no messages in period
+- /retention [days] - new joiners who posted, time to first post
+- /segments [days] - power / regular / casual / silent members
+- /dashboard_export [days] - mod only: JSON bundle for the web dashboard
+
 Setup: see README.md. Needs Message Content + Server Members +
 Voice States intents in the Developer Portal, and a token in .env.
 Never share the token or paste it in chat.
 """
 import csv
 import io
+import json
 
 import discord
 from discord import app_commands
@@ -64,6 +78,14 @@ def _delta_text(delta):
         return "no previous period to compare"
     arrow = "▲" if delta >= 0 else "▼"
     return f"{arrow} {abs(delta)}% vs previous period"
+
+
+def _sparkline(values) -> str:
+    blocks = "▁▂▃▄▅▆▇█"
+    if not values or max(values) == 0:
+        return blocks[0] * len(values)
+    peak = max(values)
+    return "".join(blocks[min(7, int(v / peak * 7.999))] for v in values)
 
 
 # ---------- Events: tracking ----------
@@ -302,6 +324,194 @@ async def activity_export(interaction: discord.Interaction, days: int = 30):
                         filename=f"activity-{days}d.csv")
     await interaction.response.send_message(
         f"Daily activity for the last {days} days ({len(rows)} days):", file=file, ephemeral=True)
+
+
+# ---------- Advanced v2 commands ----------
+
+@bot.tree.command(name="health", description="Server health score 0-100 with grade and tips")
+@app_commands.describe(days="Period in days")
+async def health(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    total = interaction.guild.member_count if interaction.guild else None
+    data = store.get_health(str(interaction.guild_id), days, total)
+    embed = discord.Embed(
+        title=f"🩺 Server health — {data['score']}/100 (Grade {data['grade']})",
+        description=f"Last {days} days · {data['messages_per_day']} msgs/day"
+                    + (f" · {data['active_ratio_pct']}% of members active" if data["active_ratio_pct"] is not None else ""),
+        colour=discord.Colour.green() if data["score"] >= 55 else discord.Colour.orange(),
+    )
+    labels = {"activity": "Activity volume", "active_ratio": "Active ratio",
+              "growth": "Growth", "diversity": "Channel diversity", "engagement": "Engagement"}
+    for key, label in labels.items():
+        pts = data["components"][key]
+        embed.add_field(name=label, value=f"{_bar(pts, 20)} {pts}/20", inline=False)
+    if data["tips"]:
+        embed.add_field(name="💡 Improve it", value="\n".join(f"• {t}" for t in data["tips"])[:1000], inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="trend", description="Daily activity trend, spikes and 7-day forecast")
+@app_commands.describe(days="Period in days")
+async def trend(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    data = store.get_trend(str(interaction.guild_id), days)
+    values = [d["messages"] for d in data["daily"]]
+    lines = [f"**📈 Trend — last {days} days**\n",
+             f"`{_sparkline(values)}`",
+             f"Average: **{data['mean_per_day']} msgs/day** · {_delta_text(data['messages_delta_pct'])}",
+             f"Peak: **{data['peak_day']['day']}** ({data['peak_day']['messages']:,} msgs) · "
+             f"Quietest: **{data['quietest_day']['day']}** ({data['quietest_day']['messages']:,})",
+             f"Direction: **{data['slope_per_day']:+.2f} msgs/day** · Forecast next 7 days: **~{data['forecast_next_7_days']:,} msgs**"]
+    if data["spikes"]:
+        lines.append("🔥 Spike days: " + ", ".join(f"{s['day']} ({s['messages']:,})" for s in data["spikes"][:5]))
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="streaks", description="Longest and current active-day streaks")
+@app_commands.describe(days="Period in days", limit="How many members to show (max 20)")
+async def streaks(interaction: discord.Interaction, days: int = 30, limit: int = 10):
+    days = _days(days)
+    rows = store.get_streaks(str(interaction.guild_id), days, max(1, min(limit, 20)))
+    if not rows:
+        await interaction.response.send_message("No streaks yet. Run /activity_scan to backfill.", ephemeral=True)
+        return
+    lines = [f"**🔥 Activity streaks — last {days} days**\n"]
+    for i, r in enumerate(rows, start=1):
+        lines.append(f"{i}. **{r['username']}** — longest **{r['longest_streak']} days**, "
+                     f"current **{r['current_streak']}**, active {r['active_days']} days")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="engagement", description="Engagement ratios and most engaging channels")
+@app_commands.describe(days="Period in days")
+async def engagement(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    total = interaction.guild.member_count if interaction.guild else None
+    data = store.get_engagement(str(interaction.guild_id), days, total)
+    lines = [f"**💡 Engagement — last {days} days**\n",
+             f"Reactions per message: **{data['reactions_per_message']}**",
+             f"Messages per active member: **{data['messages_per_active_member']}**",
+             f"Voice minutes per active member: **{data['voice_minutes_per_active_member']}**"]
+    if data["active_ratio_pct"] is not None:
+        lines.append(f"Active ratio: **{data['active_ratio_pct']}%** of members")
+    if data["channels"]:
+        lines.append("\n**Most engaging channels (reactions per message):**")
+        for c in data["channels"][:5]:
+            lines.append(f"• **#{c['channel_name']}** — {c['reactions_per_message']} ({c['reactions']} reactions / {c['messages']} msgs)")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="voice_top", description="Voice activity leaderboard")
+@app_commands.describe(days="Period in days")
+async def voice_top(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    rows = store.get_voice_top(str(interaction.guild_id), days, 10)
+    if not rows:
+        await interaction.response.send_message("No voice activity tracked yet.", ephemeral=True)
+        return
+    lines = [f"**🎙️ Voice leaderboard — last {days} days**\n"]
+    for i, r in enumerate(rows, start=1):
+        lines.append(f"{i}. **{r['username']}** — {r['voice_minutes']:,} min ({r['sessions']} sessions)")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="reactions_top", description="Reactions leaderboard and top emojis")
+@app_commands.describe(days="Period in days")
+async def reactions_top(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    data = store.get_reactions_top(str(interaction.guild_id), days, 10)
+    if not data["members"]:
+        await interaction.response.send_message("No reactions tracked yet.", ephemeral=True)
+        return
+    lines = [f"**❤️ Reactions leaderboard — last {days} days**\n"]
+    for i, r in enumerate(data["members"], start=1):
+        lines.append(f"{i}. **{r['username']}** — {r['reactions']:,} reactions given")
+    if data["emojis"]:
+        lines.append("\n**Top emojis:** " + "  ".join(f"{e['emoji']} ×{e['count']}" for e in data["emojis"][:10]))
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="dead_channels", description="Zero or low-activity channels to revive or remove")
+@app_commands.describe(days="Period in days")
+async def dead_channels(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    all_channels = [{"id": c.id, "name": c.name} for c in interaction.guild.text_channels] if interaction.guild else None
+    rows = store.get_dead_channels(str(interaction.guild_id), days, all_channels)
+    if not rows:
+        await interaction.response.send_message(f"✅ No dead channels in the last {days} days — every channel is active.")
+        return
+    lines = [f"**💀 Dead / quiet channels — last {days} days ({len(rows)})**\n"]
+    for r in rows[:20]:
+        lines.append(f"• **#{r['channel_name']}** — {r['messages']:,} msgs ({r['share_pct']}%)")
+    lines.append("\nRevive them with a topic, merge them, or archive them.")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="inactive", description="Members with no messages in the period (mod only)")
+@app_commands.describe(days="Period in days")
+async def inactive(interaction: discord.Interaction, days: int = 30):
+    if not interaction.user.guild_permissions.manage_messages:
+        await interaction.response.send_message("You need Manage Messages to use this.", ephemeral=True)
+        return
+    days = _days(days)
+    await interaction.response.defer(ephemeral=True)
+    members = [{"id": m.id, "username": str(m)} async for m in interaction.guild.fetch_members(limit=None) if not m.bot] \
+        if interaction.guild else []
+    data = store.get_inactive_members(str(interaction.guild_id), days, members, 20)
+    lines = [f"**😴 Inactive members — last {days} days**\n",
+             f"**{data['inactive_members']:,} of {data['total_members']:,}** members "
+             f"({data['inactive_pct']}%) posted nothing. Active: {data['active_members']:,}."]
+    if data["sample"]:
+        lines.append("\nSample: " + ", ".join(m["username"] for m in data["sample"][:20]))
+    await interaction.followup.send("\n".join(lines)[:2000], ephemeral=True)
+
+
+@bot.tree.command(name="retention", description="New joiners who posted, and time to first post")
+@app_commands.describe(days="Period in days")
+async def retention(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    data = store.get_retention(str(interaction.guild_id), days)
+    if not data["joins"]:
+        await interaction.response.send_message(f"No joins tracked in the last {days} days yet.", ephemeral=True)
+        return
+    lines = [f"**🌱 New member retention — last {days} days**\n",
+             f"Joined: **{data['joins']}** · Posted at least once: **{data['retained']}** "
+             f"(**{data['retention_pct']}%**)"]
+    if data["median_hours_to_first_post"] is not None:
+        lines.append(f"Median time to first post: **{data['median_hours_to_first_post']} hours**")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="segments", description="Power, regular, casual and silent member segments")
+@app_commands.describe(days="Period in days")
+async def segments(interaction: discord.Interaction, days: int = 30):
+    days = _days(days)
+    total = interaction.guild.member_count if interaction.guild else None
+    data = store.get_segments(str(interaction.guild_id), days, total)
+    lines = [f"**👥 Member segments — last {days} days**\n",
+             f"⚡ Power (100+ msgs): **{data['power']}** ({data['power_pct']}%)",
+             f"💬 Regular (20–99): **{data['regular']}** ({data['regular_pct']}%)",
+             f"👋 Casual (1–19): **{data['casual']}** ({data['casual_pct']}%)"]
+    if data["silent"] is not None:
+        lines.append(f"😴 Silent (0): **{data['silent']}** ({data['silent_pct']}%)")
+    lines.append(f"\nActive: **{data['active']}** of **{data['total']}** members")
+    await interaction.response.send_message("\n".join(lines)[:2000])
+
+
+@bot.tree.command(name="dashboard_export", description="Download a JSON bundle for the web dashboard (mod only)")
+@app_commands.describe(days="Period in days")
+async def dashboard_export(interaction: discord.Interaction, days: int = 30):
+    if not interaction.user.guild_permissions.manage_messages:
+        await interaction.response.send_message("You need Manage Messages to use this.", ephemeral=True)
+        return
+    days = _days(days)
+    total = interaction.guild.member_count if interaction.guild else None
+    bundle = store.get_dashboard_bundle(str(interaction.guild_id), days, total)
+    payload = json.dumps(bundle, indent=2, default=str).encode("utf-8")
+    file = discord.File(io.BytesIO(payload), filename=f"dashboard-bundle-{days}d.json")
+    await interaction.response.send_message(
+        f"Dashboard bundle for the last {days} days — upload it to the web dashboard analyzer:",
+        file=file, ephemeral=True)
 
 
 if __name__ == "__main__":
