@@ -1,4 +1,4 @@
-# Discord Server Activity Analyzer Bot — v2
+# Discord Server Activity Analyzer Bot — v3
 
 A standalone Discord bot that lives in your server and answers activity questions in Discord — no uploaded export needed.
 
@@ -15,12 +15,21 @@ This repo has the same bot in **Python and JavaScript**. Run one, not both at th
 - **Python (this folder):** `bot.py` + `activity.py`, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py`
 - **JavaScript (`js/`):** `js/bot.js` + `js/activity.js`, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js`
 
-Both track the same events in the same SQLite tables and have the same 19 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+Both track the same events in the same SQLite tables and have the same 20 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+
+## Bot UI (v3)
+
+Every reply is a designed embed — shared **Activity Analyzer** author, period/page footer, timestamp, blurple colour (green/orange/red where status matters), progress bars, medal badges and sparklines. No more plain-text walls.
+
+- **Period buttons:** `/activity`, `/health` and `/trend` have **7d / 14d / 30d / 90d** buttons under the embed. The active period is highlighted and disabled; tapping another period re-renders the same embed in place.
+- **Pagination:** `/top`, `/channels`, `/streaks`, `/voice_top`, `/reactions_top` and `/dead_channels` are ranked embeds (10 per page, bars + share %) with **◀ Prev / Page x of y / Next ▶** buttons.
+- **`/help`** lists every command grouped: Overview, People, Channels, Mod only.
 
 ## Commands
 
 | Command | Who | What it shows |
 |---|---|---|
+| `/help` | Everyone | Grouped list of all 20 commands |
 | `/activity [days]` | Everyone | Overview: messages, active members, voice minutes, reactions, joins/leaves, net growth, top channel/member, with % change vs previous period |
 | `/top [days] [limit]` | Everyone | Most active members, with share % |
 | `/channels [days]` | Everyone | Most active channels |
@@ -30,7 +39,7 @@ Both track the same events in the same SQLite tables and have the same 19 comman
 | `/activity_report [days] [channel]` | Mods | Post a summary embed to a channel |
 | `/activity_export [days]` | Mods | Daily activity CSV as a file (same format as the dashboard export) |
 
-### Advanced v2 commands
+### Advanced commands
 
 | Command | Who | What it shows |
 |---|---|---|

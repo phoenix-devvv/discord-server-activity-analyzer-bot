@@ -1,5 +1,16 @@
 # Changelog
 
+## v3 — Bot UI redesign (2026-12-12)
+
+Full UI redesign in both Python (repo root) and JavaScript (`js/`). 20 commands total (added `/help`). No aggregation or database changes — same SQLite tables, same numbers, existing history keeps working.
+
+- **Embed design system everywhere:** every command reply is now a rich embed with a shared "Activity Analyzer" author, period/page footer ("Tracked live in your server"), timestamp, blurple colour (green/orange/red where status matters), progress bars, medal/rank badges and sparklines. Plain-text replies are gone (exports and mod confirmations are clean embeds too).
+- **Period buttons:** `/activity`, `/health` and `/trend` get 7d / 14d / 30d / 90d buttons; the active period is highlighted and disabled, tapping another re-renders the same embed in place.
+- **Pagination:** `/top`, `/channels`, `/streaks`, `/voice_top`, `/reactions_top` and `/dead_channels` are paginated ranked embeds (10 per page) with Prev / Page x of y / Next buttons.
+- **Designed embeds** for `/heatmap` (two-column hour chart + weekday bars), `/engagement`, `/segments`, `/retention`, `/inactive` and `/member` (avatar thumbnail, rank badge).
+- **New `/help`** command: all commands grouped (Overview, People, Channels, Mod only).
+- JS package version bumped to 3.0.0. Tests unchanged and still pass in both languages with identical numbers.
+
 ## v2 — Advanced analytics (2026-12-12)
 
 11 new commands, in both Python (repo root) and JavaScript (`js/`). 19 commands total. No database migration needed — v2 reads the same SQLite tables as v1, so existing history keeps working.
