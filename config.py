@@ -74,3 +74,16 @@ AUTOROLE_ID = os.getenv("AUTOROLE_ID", "").strip() or None
 SUGGESTIONS_CHANNEL_NAME = os.getenv("SUGGESTIONS_CHANNEL_NAME", "suggestions")
 LEVELING_ENABLED = _bool_env("LEVELING_ENABLED", True)
 XP_COOLDOWN_SECONDS = int(os.getenv("XP_COOLDOWN_SECONDS", "60"))
+
+# ---------- Universal Bot v6 Phase 1: tickets/giveaways/roles ----------
+# Per-guild /ticket setup overrides these .env defaults.
+TICKET_CATEGORY_ID = os.getenv("TICKET_CATEGORY_ID", "").strip() or None
+TICKET_SUPPORT_ROLE_ID = os.getenv("TICKET_SUPPORT_ROLE_ID", "").strip() or None
+TICKET_LOG_CHANNEL_ID = os.getenv("TICKET_LOG_CHANNEL_ID", "").strip() or None
+TICKET_MAX_OPEN_PER_USER = int(os.getenv("TICKET_MAX_OPEN_PER_USER", "3"))
+
+# ---------- Universal Bot v6 Phase 2: economy/shop/profile ----------
+ECONOMY_CURRENCY_NAME = os.getenv("ECONOMY_CURRENCY_NAME", "Coins")
+ECONOMY_DAILY_AMOUNT = int(os.getenv("ECONOMY_DAILY_AMOUNT", "250"))
+ECONOMY_WORK_COOLDOWN_SECONDS = int(
+    os.getenv("ECONOMY_WORK_COOLDOWN_SECONDS", "3600"))

@@ -1,9 +1,14 @@
 """
-Universal Bot - v5 (welcome/goodbye + leveling + community)
+Universal Bot - v6 (tickets/giveaways/roles/economy/shop/starboard/
+birthdays/temp voice/invites/games/tools/AutoMod config/level
+rewards/dashboard/setup wizard/searchable help)
 One bot for any server: Activity Analytics + Moderation + AutoMod +
 Anti-Nuke + Welcome/Goodbye + Leveling + Utility + Polls/Suggestions/
-AFK/Reminders + Fun. (Repo name stays discord-server-activity-
-analyzer-bot; the bot itself is now the Universal Bot.)
+AFK/Reminders + Fun + all v6 systems above. (Repo name stays
+discord-server-activity-analyzer-bot; the bot is the Universal Bot.)
+150 selectable slash actions: 62 v5 top-level commands + 88 v6
+subcommands in 16 groups = 78 top-level (under Discord's 100 cap).
+v6 logic lives in v6_phase1..6.py; /help query:<word> searches all.
 
 It tracks (in local SQLite, server_activity.db):
 - every message: who, which channel, when
@@ -16,7 +21,7 @@ re-render in place. List commands (/top, /channels, /streaks,
 /voice_top, /reactions_top, /dead_channels) are paginated ranked
 embeds with Prev/Next buttons. /help lists every command, grouped.
 
-Commands (62): the 20 activity/UI commands below, moderation
+v5 commands (62): the 20 activity/UI commands below, moderation
 (/warn /warnings /clear_warnings /kick /ban /unban /timeout
 /untimeout /purge /slowmode /lock /unlock /modlog + AutoMod),
 anti-nuke (/antinuke_status /antinuke_whitelist_add
@@ -74,6 +79,23 @@ from antinuke import DEFAULT_THRESHOLDS, AntiNukeStore
 from moderation import ModerationStore, check_message, escalation_for
 from universal import (UniversalStore, coinflip, create_poll, eightball,
                        poll_results, roll_dice, vote_poll)
+from v6_phase2 import V6Phase2Store
+from v6_phase6 import (build_dashboard_bundle, evaluate_setup,
+                       guild_counts, search_commands, setup_guide)
+from v6_phase5 import (V6Phase5Store, calculate, choose_option, color_info,
+                       discord_timestamp_formats, parse_timestamp)
+from v6_phase4 import (RPS_EMOJI, V6Phase4Store, guess_number,
+                       hangman_display, hangman_guess, new_guess_game,
+                       new_hangman, pick_fact, pick_joke, pick_rps,
+                       pick_trivia, rps_result, slots_spin, trivia_answer)
+from v6_phase3 import (V6Phase3Store, birthday_text, can_manage_tempvoice,
+                       days_until_birthday, find_used_invite,
+                       render_tempvoice_name, starboard_action,
+                       validate_voice_limit)
+from v6_phase1 import (DEFAULT_MAX_OPEN_TICKETS, V6Phase1Store,
+                       can_assign_role, can_close_ticket, format_transcript,
+                       is_giveaway_manager, is_ticket_staff,
+                       ticket_channel_name, validate_max_open_tickets)
 from welcome import (GuildSettingsStore, build_goodbye_embed_data,
                      build_welcome_embed_data, format_duration,
                      is_valid_color, parse_color)
@@ -95,10 +117,19 @@ mod_store = ModerationStore(config.DB_PATH)
 nuke_store = AntiNukeStore(config.DB_PATH)
 settings_store = GuildSettingsStore(config.DB_PATH)
 universal_store = UniversalStore(config.DB_PATH)
-BOT_VERSION = "5.0.0"
-COMMAND_COUNT = 62
+phase1_store = V6Phase1Store(config.DB_PATH)
+phase2_store = V6Phase2Store(config.DB_PATH)
+phase3_store = V6Phase3Store(config.DB_PATH)
+phase4_store = V6Phase4Store(config.DB_PATH)
+phase5_store = V6Phase5Store(config.DB_PATH)
+BOT_VERSION = "6.0.0"
+# Selectable actions = v5 62 + v6 subcommands; top-level stays <100.
+COMMAND_COUNT = 150
+TOP_LEVEL_COMMAND_COUNT = 78
 START_TIME = time.time()
 _reminder_task = None
+_giveaway_task = None
+_birthday_task = None
 # AutoMod spam tracking: (guild_id, user_id) -> [epoch seconds]
 _recent_messages = {}
 
@@ -375,7 +406,7 @@ def _trend_embed(guild_id, days, total_members=None):
 def _help_embed():
     embed = _embed(
         "📖 Universal Bot — help",
-        "**62 commands, one bot for any server.** Activity commands take "
+        "**150 commands, one bot for any server.** Activity commands take "
         "an optional `days` (7, 14, 30 or 90; default 30). "
         "`/activity`, `/health` and `/trend` have period buttons; "
         "leaderboards paginate with Prev/Next.")
@@ -434,6 +465,29 @@ def _help_embed():
         "`/suggest <text>` — suggestion embed with 👍/👎 · `/set_suggestions` (Manage Server)\n"
         "`/afk [reason]` — toggle AFK; mentioning you shows your reason\n"
         "`/remind <minutes> <text>` — reminder ping when due"), inline=False)
+    embed.add_field(name="🎫 Tickets · 🎉 Giveaways · 🎭 Roles (v6)", value=(
+        "`/ticket open` · `/ticket close` · `/ticket claim` · `/ticket add/remove`\n"
+        "`/ticket list` · `/ticket transcript` · `/ticket setup/panel` (Manage Server)\n"
+        "`/giveaway create` (mod) · `/giveaway enter/end/reroll/cancel/list`\n"
+        "`/roles create/add/remove/list/post/delete` — button + reaction roles"), inline=False)
+    embed.add_field(name="🪙 Economy · Shop · Profile (v6)", value=(
+        "`/economy balance/daily/work/deposit/withdraw/transfer/leaderboard`\n"
+        "`/shop list/buy/inventory` · `/shop add/remove` (Manage Server)\n"
+        "`/profile view/bio/color/achievements`"), inline=False)
+    embed.add_field(name="⭐ Starboard · 🎂 Birthdays · 🎙️ Temp voice · ✉️ Invites (v6)", value=(
+        "`/starboard setup/config/top` · `/birthday set/remove/list/upcoming`\n"
+        "`/birthday setup` (Manage Server) · `/tempvoice setup/name/limit/lock/unlock/claim`\n"
+        "`/invites view/leaderboard` · `/invites reset` (Manage Server)"), inline=False)
+    embed.add_field(name="🎮 Games (v6)", value=(
+        "`/game rps/slots/trivia/guess_start/guess/hangman/hangman_guess`\n"
+        "`/game stats/leaderboard/joke/fact` — game points, not coins"), inline=False)
+    embed.add_field(name="🧰 Tools · 🤖 AutoMod config · ⭐ Rewards (v6)", value=(
+        "`/tools calc/timestamp/color/choose/todo_add/todo_list/todo_done/todo_remove`\n"
+        "`/automod config/set/word_add/word_remove/word_list/exempt_role`\n"
+        "`/rewards add/remove/list/check` — roles for leveling up"), inline=False)
+    embed.add_field(name="📊 Dashboard · 🧭 Setup (v6)", value=(
+        "`/dashboard summary/export` · `/setup check/apply/guide`\n"
+        "`/help query:<word>` — search all 150 commands"), inline=False)
     embed.add_field(name="🎲 Fun", value=(
         "`/eightball <question>` · `/coinflip` · `/roll [2d6]`"), inline=False)
     return embed
@@ -444,9 +498,16 @@ def _help_embed():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} - Universal Bot v{BOT_VERSION} ready")
-    global _reminder_task
+    global _reminder_task, _giveaway_task
     if _reminder_task is None or _reminder_task.done():
         _reminder_task = asyncio.create_task(_reminder_loop())
+    if _giveaway_task is None or _giveaway_task.done():
+        _giveaway_task = asyncio.create_task(_giveaway_loop())
+    global _birthday_task
+    if _birthday_task is None or _birthday_task.done():
+        _birthday_task = asyncio.create_task(_birthday_loop())
+    for guild in bot.guilds:
+        await _snapshot_invites(guild)
     try:
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
@@ -514,6 +575,10 @@ async def on_voice_state_update(member, before, after):
         store.log_voice_leave(member.guild.id, member.id)
         store.log_voice_join(member.guild.id, after.channel.id,
                              after.channel.name, member.id, str(member))
+    try:
+        await _tempvoice_update(member, before, after)
+    except Exception as e:
+        print(f"Temp voice error: {e}")
 
 
 @bot.event
@@ -524,6 +589,10 @@ async def on_member_join(member):
             await _send_welcome(member)
         except Exception as e:
             print(f"Welcome error: {e}")
+        try:
+            await _detect_invite(member)
+        except Exception as e:
+            print(f"Invite tracking error: {e}")
 
 
 @bot.event
@@ -537,6 +606,7 @@ async def on_member_remove(member):
             await _send_goodbye(member)
         except Exception as e:
             print(f"Goodbye error: {e}")
+        phase3_store.record_member_left(str(member.guild.id), str(member.id))
         try:
             actor = await _audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
             if actor is not None and not (bot.user and actor.id == bot.user.id):
@@ -547,8 +617,23 @@ async def on_member_remove(member):
 
 # ---------- Slash commands ----------
 
-@bot.tree.command(name="help", description="All 62 Universal Bot commands, grouped")
-async def help_cmd(interaction: discord.Interaction):
+@bot.tree.command(name="help", description="All 150 Universal Bot commands, grouped or searched")
+@app_commands.describe(query="Search commands, e.g. ticket, coins, starboard")
+async def help_cmd(interaction: discord.Interaction, query: str = None):
+    if query:
+        results = search_commands(query, 15)
+        if not results:
+            await interaction.response.send_message(embed=_empty(
+                "📖 No matches",
+                f"No commands match **{query}**. Try `/help` for the "
+                "full grouped list."), ephemeral=True)
+            return
+        lines = [f"`{r['invocation']}` — {r['category']}"
+                 for r in results]
+        await interaction.response.send_message(embed=_embed(
+            f"📖 Commands matching “{query}”",
+            "\n".join(lines), footer_extra="Help search"))
+        return
     await interaction.response.send_message(embed=_help_embed())
 
 
@@ -1008,20 +1093,30 @@ async def dashboard_export(interaction: discord.Interaction, days: int = 30):
 
 async def _run_automod(message):
     """Returns True if a violation was actioned (message removed)."""
-    if not config.AUTOMOD_ENABLED or not message.guild:
+    if not message.guild:
+        return False
+    # Per-guild /automod config (v6 Phase 5); .env defaults until set.
+    automod_cfg = phase5_store.automod_check_config(str(message.guild.id))
+    if not automod_cfg["configured"]:
+        automod_cfg["enabled"] = config.AUTOMOD_ENABLED
+        automod_cfg["blocked_words"] = config.AUTOMOD_BLOCKED_WORDS
+    if not automod_cfg["enabled"]:
         return False
     member = message.author
     perms = getattr(member, "guild_permissions", None)
     if perms is not None and (perms.administrator or perms.manage_messages):
         return False  # mods/admins are exempt from AutoMod
+    exempt_id = automod_cfg.get("exempt_role_id")
+    if exempt_id and any(str(r.id) == str(exempt_id)
+                         for r in getattr(member, "roles", [])):
+        return False
     now = time.time()
     key = (str(message.guild.id), str(member.id))
-    recent = [t for t in _recent_messages.get(key, []) if now - t <= 10]
+    window = max(automod_cfg["spam_window_seconds"], 1)
+    recent = [t for t in _recent_messages.get(key, []) if now - t <= window]
     recent.append(now)
     _recent_messages[key] = recent
-    violations = check_message(
-        message.content, recent,
-        {"blocked_words": config.AUTOMOD_BLOCKED_WORDS})
+    violations = check_message(message.content, recent, automod_cfg)
     if not violations:
         return False
     kinds = ", ".join(v["kind"] for v in violations)
@@ -1853,6 +1948,11 @@ async def _handle_message_universal(message, automod_violation=False):
             f"({result['xp']:,} XP total)",
             colour=GREEN, footer_extra="Leveling")
         embed.set_thumbnail(url=author.display_avatar.url)
+        granted = await _grant_level_rewards(guild, author, result["level"])
+        if granted:
+            embed.add_field(
+                name="🎁 Level reward",
+                value=", ".join(r.mention for r in granted), inline=False)
         try:
             await channel.send(embed=embed)
         except discord.HTTPException:
@@ -2399,6 +2499,3092 @@ async def roll_cmd(interaction: discord.Interaction, dice: str = "1d6"):
         f"**{result['total']}**" +
         (f"  ({rolls_text})" if result["count"] > 1 else ""),
         footer_extra="Fun"))
+
+
+# ---------- Universal Bot v6 Phase 1: tickets/giveaways/roles ----------
+# 3 top-level groups (/ticket /giveaway /roles), 21 subcommands.
+# Buttons use stable custom_ids (v6ticket:/v6giveaway:/v6role:) handled
+# in on_interaction, so they keep working after a bot restart.
+
+def _v6_view(buttons):
+    """buttons: [(label, custom_id, style, emoji_or_None)] max 25."""
+    view = discord.ui.View(timeout=None)
+    for label, custom_id, style, emoji in buttons[:25]:
+        view.add_item(discord.ui.Button(
+            label=str(label)[:80], custom_id=custom_id, style=style,
+            emoji=emoji))
+    return view
+
+
+async def _v6_error(interaction, title, message):
+    embed = _empty(title, message)
+    if interaction.response.is_done():
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def _ticket_cfg(guild_id):
+    cfg = dict(phase1_store.get_ticket_config(str(guild_id)))
+    if not cfg.get("configured"):
+        cfg["category_id"] = config.TICKET_CATEGORY_ID
+        cfg["support_role_id"] = config.TICKET_SUPPORT_ROLE_ID
+        cfg["log_channel_id"] = config.TICKET_LOG_CHANNEL_ID
+        try:
+            cfg["max_open_per_user"] = validate_max_open_tickets(
+                config.TICKET_MAX_OPEN_PER_USER)
+        except ValueError:
+            cfg["max_open_per_user"] = DEFAULT_MAX_OPEN_TICKETS
+    else:
+        cfg["category_id"] = cfg.get("category_id") or config.TICKET_CATEGORY_ID
+        cfg["support_role_id"] = (cfg.get("support_role_id")
+                                  or config.TICKET_SUPPORT_ROLE_ID)
+        cfg["log_channel_id"] = (cfg.get("log_channel_id")
+                                 or config.TICKET_LOG_CHANNEL_ID)
+    return cfg
+
+
+def _is_ticket_staff_member(member, guild_id, ticket=None):
+    perms = getattr(member, "guild_permissions", None)
+    support_id = _ticket_cfg(guild_id).get("support_role_id")
+    has_support = bool(support_id) and any(
+        str(r.id) == str(support_id) for r in getattr(member, "roles", []))
+    if ticket is None:
+        return bool(perms and perms.manage_messages) or has_support
+    return is_ticket_staff(member.id, ticket,
+                           bool(perms and perms.manage_messages), has_support)
+
+
+async def _ticket_transcript_text(guild, ticket):
+    if ticket.get("transcript"):
+        return ticket["transcript"]
+    channel = None
+    if ticket.get("channel_id"):
+        try:
+            channel = guild.get_channel(int(ticket["channel_id"]))
+        except (TypeError, ValueError):
+            channel = None
+    messages = []
+    if channel is not None and hasattr(channel, "history"):
+        try:
+            async for msg in channel.history(limit=500, oldest_first=True):
+                messages.append({
+                    "ts": msg.created_at.isoformat(),
+                    "author": str(msg.author),
+                    "content": msg.content,
+                    "attachments": ", ".join(
+                        a.filename for a in msg.attachments),
+                })
+        except discord.HTTPException:
+            pass
+    return format_transcript(ticket, messages)
+
+
+async def _open_ticket_for(interaction, subject=None):
+    guild = interaction.guild
+    if guild is None:
+        await _v6_error(interaction, "🎫 Tickets", "Use this in a server.")
+        return
+    me = guild.me
+    if me is None or not me.guild_permissions.manage_channels:
+        await _v6_error(
+            interaction, "🎫 Missing permission",
+            "I need **Manage Channels** to create ticket channels. "
+            "Ask an admin to fix my role, then try again.")
+        return
+    cfg = _ticket_cfg(guild.id)
+    try:
+        ticket = phase1_store.create_ticket(
+            str(guild.id), str(interaction.user.id), str(interaction.user),
+            subject or "", max_open=cfg["max_open_per_user"])
+    except ValueError as e:
+        await _v6_error(interaction, "🎫 Ticket not opened", str(e))
+        return
+    await interaction.response.defer(ephemeral=True)
+    category = None
+    if cfg.get("category_id"):
+        try:
+            found = guild.get_channel(int(cfg["category_id"]))
+            if isinstance(found, discord.CategoryChannel):
+                category = found
+        except (TypeError, ValueError):
+            category = None
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        interaction.user: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            attach_files=True),
+        me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            manage_messages=True),
+    }
+    support_role = None
+    if cfg.get("support_role_id"):
+        try:
+            support_role = guild.get_role(int(cfg["support_role_id"]))
+        except (TypeError, ValueError):
+            support_role = None
+    if support_role is not None:
+        overwrites[support_role] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            attach_files=True)
+    try:
+        channel = await guild.create_text_channel(
+            ticket_channel_name(ticket["number"], str(interaction.user)),
+            category=category, overwrites=overwrites,
+            topic=f"Ticket #{ticket['number']} opened by {interaction.user}",
+            reason=f"Universal Bot ticket #{ticket['number']}")
+    except discord.HTTPException as e:
+        phase1_store.delete_ticket(ticket["id"])
+        await interaction.followup.send(embed=_empty(
+            "🎫 Ticket not opened",
+            f"Discord refused the channel ({e}). Check my Manage Channels "
+            "permission and the category permissions."), ephemeral=True)
+        return
+    ticket = phase1_store.set_ticket_channel(ticket["id"], str(channel.id))
+    embed = _embed(
+        f"🎫 Ticket #{ticket['number']}",
+        f"{interaction.user.mention} opened this ticket"
+        + (f": **{ticket['subject']}**" if ticket["subject"] else ".")
+        + "\nStaff will reply here. Use the buttons or "
+          "`/ticket claim` / `/ticket close`.",
+        colour=GREEN, footer_extra="Tickets")
+    if support_role is not None:
+        embed.add_field(name="🛡️ Support", value=support_role.mention,
+                        inline=True)
+    view = _v6_view([
+        ("Claim", f"v6ticket:claim:{ticket['id']}",
+         discord.ButtonStyle.primary, "🙋"),
+        ("Close", f"v6ticket:close:{ticket['id']}",
+         discord.ButtonStyle.danger, "🔒"),
+    ])
+    try:
+        await channel.send(
+            content=interaction.user.mention
+            + (f" {support_role.mention}" if support_role else ""),
+            embed=embed, view=view)
+    except discord.HTTPException:
+        pass
+    await interaction.followup.send(embed=_embed(
+        "🎫 Ticket opened",
+        f"Your ticket is ready: {channel.mention} "
+        f"(#{ticket['number']}).", colour=GREEN, footer_extra="Tickets"),
+        ephemeral=True)
+
+
+def _resolve_ticket(interaction, ticket_id=None):
+    if ticket_id is not None:
+        ticket = phase1_store.get_ticket(ticket_id)
+        if ticket is None or str(ticket["guild_id"]) != str(interaction.guild_id):
+            return None
+        return ticket
+    return phase1_store.get_ticket_by_channel(str(interaction.channel_id))
+
+
+async def _perform_close_ticket(guild, ticket, closer, reason=None):
+    transcript = await _ticket_transcript_text(guild, ticket)
+    closed = phase1_store.close_ticket(
+        ticket["id"], str(closer.id), reason or "", transcript)
+    cfg = _ticket_cfg(guild.id)
+    file = discord.File(io.BytesIO(transcript.encode("utf-8")),
+                        filename=f"ticket-{ticket['number']}-transcript.txt")
+    embed = _embed(
+        f"🎫 Ticket #{ticket['number']} closed",
+        f"Opened by <@{ticket['opener_id']}> · closed by {closer.mention}"
+        + (f"\nReason: **{reason}**" if reason else "")
+        + "\nTranscript attached. Also available with "
+          f"`/ticket transcript ticket_id:{ticket['id']}`.",
+        colour=ORANGE, footer_extra="Tickets")
+    log_channel = None
+    if cfg.get("log_channel_id"):
+        try:
+            log_channel = guild.get_channel(int(cfg["log_channel_id"]))
+        except (TypeError, ValueError):
+            log_channel = None
+    log_channel = log_channel or _mod_log_channel(guild)
+    if log_channel is not None:
+        try:
+            await log_channel.send(embed=embed, file=file)
+        except discord.HTTPException:
+            pass
+    opener = guild.get_member(int(ticket["opener_id"])) \
+        if str(ticket["opener_id"]).isdigit() else None
+    if opener is not None:
+        try:
+            dm_file = discord.File(
+                io.BytesIO(transcript.encode("utf-8")),
+                filename=f"ticket-{ticket['number']}-transcript.txt")
+            await opener.send(embed=embed, file=dm_file)
+        except (discord.HTTPException, discord.Forbidden):
+            pass
+    return closed
+
+
+async def _close_ticket_flow(interaction, ticket, reason=None):
+    guild = interaction.guild
+    perms = interaction.user.guild_permissions
+    support_id = _ticket_cfg(guild.id).get("support_role_id")
+    has_support = bool(support_id) and any(
+        str(r.id) == str(support_id)
+        for r in getattr(interaction.user, "roles", []))
+    if not can_close_ticket(interaction.user.id, ticket,
+                            perms.manage_messages, has_support):
+        await _v6_error(
+            interaction, "🎫 Cannot close",
+            "Only the ticket opener or staff (Manage Messages / support "
+            "role / claimer) can close this ticket.")
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        closed = await _perform_close_ticket(
+            guild, ticket, interaction.user, reason)
+    except ValueError as e:
+        await interaction.followup.send(
+            embed=_empty("🎫 Cannot close", str(e)), ephemeral=True)
+        return
+    await interaction.followup.send(embed=_embed(
+        f"🎫 Ticket #{closed['number']} closed",
+        "Transcript saved"
+        + (" and posted to the log channel." if _ticket_cfg(guild.id).get(
+            "log_channel_id") or _mod_log_channel(guild) else ".")
+        + " This channel will now be deleted.",
+        colour=GREEN, footer_extra="Tickets"), ephemeral=True)
+    channel = None
+    if ticket.get("channel_id"):
+        try:
+            channel = guild.get_channel(int(ticket["channel_id"]))
+        except (TypeError, ValueError):
+            channel = None
+    if channel is not None:
+        try:
+            await channel.delete(
+                reason=f"Ticket #{ticket['number']} closed by {interaction.user}")
+        except discord.HTTPException:
+            pass
+
+
+ticket_group = app_commands.Group(
+    name="ticket", description="Support tickets: open, claim, close, transcripts")
+
+
+@ticket_group.command(name="setup",
+                      description="Set ticket category/support role/log/max (Manage Server)")
+@app_commands.describe(category="Category new ticket channels go under",
+                       support_role="Role that can see and claim tickets",
+                       log_channel="Channel for closed-ticket transcripts",
+                       max_open="Max open tickets per member (1-10)")
+async def ticket_setup_cmd(interaction: discord.Interaction,
+                           category: discord.CategoryChannel = None,
+                           support_role: discord.Role = None,
+                           log_channel: discord.TextChannel = None,
+                           max_open: int = None):
+    if not await _require_manage_server(interaction):
+        return
+    if category is None and support_role is None and log_channel is None \
+            and max_open is None:
+        cfg = _ticket_cfg(interaction.guild_id)
+        embed = _embed("🎫 Ticket setup", footer_extra="Tickets")
+        embed.add_field(name="📁 Category",
+                        value=f"<#{cfg['category_id']}>" if cfg.get("category_id") else "Not set (channels at top level)", inline=False)
+        embed.add_field(name="🛡️ Support role",
+                        value=f"<@&{cfg['support_role_id']}>" if cfg.get("support_role_id") else "Not set (Manage Messages = staff)", inline=False)
+        embed.add_field(name="📜 Log channel",
+                        value=f"<#{cfg['log_channel_id']}>" if cfg.get("log_channel_id") else "Not set (falls back to mod-log)", inline=False)
+        embed.add_field(name="🔢 Max open per member",
+                        value=str(cfg["max_open_per_user"]), inline=True)
+        embed.add_field(name="⚙️ Change it",
+                        value="`/ticket setup category:… support_role:… log_channel:… max_open:3`\nThen post an open button with `/ticket panel`. I need **Manage Channels**.",
+                        inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    try:
+        cfg = phase1_store.set_ticket_config(
+            str(interaction.guild_id),
+            category_id=str(category.id) if category else None,
+            support_role_id=str(support_role.id) if support_role else None,
+            log_channel_id=str(log_channel.id) if log_channel else None,
+            max_open_per_user=max_open)
+    except ValueError as e:
+        await _v6_error(interaction, "🎫 Invalid setup", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎫 Ticket setup saved",
+        f"Category: {category.mention if category else 'unchanged'} · "
+        f"Support: {support_role.mention if support_role else 'unchanged'} · "
+        f"Log: {log_channel.mention if log_channel else 'unchanged'} · "
+        f"Max open: **{cfg['max_open_per_user']}**\n"
+        "Post an open button with `/ticket panel`.",
+        colour=GREEN, footer_extra="Tickets"), ephemeral=True)
+
+
+@ticket_group.command(name="panel",
+                      description="Post an Open Ticket button panel (Manage Server)")
+@app_commands.describe(channel="Channel to post the panel in (default: here)",
+                       title="Panel title", message="Panel message")
+async def ticket_panel_cmd(interaction: discord.Interaction,
+                           channel: discord.TextChannel = None,
+                           title: str = None, message: str = None):
+    if not await _require_manage_server(interaction):
+        return
+    target = channel or interaction.channel
+    embed = _embed(
+        title or "🎫 Need help?",
+        message or "Tap **Open ticket** and a private channel will be "
+                   "created for you and the support team.",
+        footer_extra="Tickets")
+    view = _v6_view([("Open ticket", "v6ticket:open",
+                      discord.ButtonStyle.primary, "🎫")])
+    try:
+        await target.send(embed=embed, view=view)
+    except discord.HTTPException:
+        await _v6_error(interaction, "🎫 Could not post",
+                        f"I cannot post in {target.mention}.")
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎫 Ticket panel posted", f"Posted in {target.mention}.",
+        colour=GREEN, footer_extra="Tickets"), ephemeral=True)
+
+
+@ticket_group.command(name="open", description="Open a private support ticket")
+@app_commands.describe(subject="What do you need help with?")
+async def ticket_open_cmd(interaction: discord.Interaction,
+                          subject: str = None):
+    await _open_ticket_for(interaction, subject)
+
+
+@ticket_group.command(name="claim",
+                      description="Claim this ticket as staff (in the ticket channel)")
+@app_commands.describe(ticket_id="Ticket ID (default: this channel's ticket)")
+async def ticket_claim_cmd(interaction: discord.Interaction,
+                           ticket_id: int = None):
+    ticket = _resolve_ticket(interaction, ticket_id)
+    if ticket is None:
+        await _v6_error(interaction, "🎫 No ticket",
+                        "Run this inside a ticket channel, or pass a ticket_id.")
+        return
+    if not _is_ticket_staff_member(interaction.user, interaction.guild_id):
+        await _v6_error(interaction, "🎫 Staff only",
+                        "You need Manage Messages or the support role to claim.")
+        return
+    try:
+        claimed = phase1_store.claim_ticket(
+            ticket["id"], str(interaction.user.id), str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🎫 Cannot claim", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        f"🙋 Ticket #{claimed['number']} claimed",
+        f"{interaction.user.mention} is handling this ticket.",
+        colour=GREEN, footer_extra="Tickets"))
+
+
+@ticket_group.command(name="close",
+                      description="Close this ticket and save its transcript")
+@app_commands.describe(reason="Why is it being closed?",
+                       ticket_id="Ticket ID (default: this channel's ticket)")
+async def ticket_close_cmd(interaction: discord.Interaction,
+                           reason: str = None, ticket_id: int = None):
+    ticket = _resolve_ticket(interaction, ticket_id)
+    if ticket is None:
+        await _v6_error(interaction, "🎫 No ticket",
+                        "Run this inside a ticket channel, or pass a ticket_id.")
+        return
+    await _close_ticket_flow(interaction, ticket, reason)
+
+
+@ticket_group.command(name="add",
+                      description="Add a member to this ticket channel")
+@app_commands.describe(user="Member to add",
+                       ticket_id="Ticket ID (default: this channel's ticket)")
+async def ticket_add_cmd(interaction: discord.Interaction,
+                         user: discord.Member, ticket_id: int = None):
+    ticket = _resolve_ticket(interaction, ticket_id)
+    if ticket is None:
+        await _v6_error(interaction, "🎫 No ticket", "No ticket found here.")
+        return
+    if str(interaction.user.id) != str(ticket["opener_id"]) and \
+            not _is_ticket_staff_member(interaction.user, interaction.guild_id, ticket):
+        await _v6_error(interaction, "🎫 Not allowed",
+                        "Only the opener or staff can add members.")
+        return
+    try:
+        added = phase1_store.add_ticket_participant(
+            ticket["id"], str(user.id), str(user))
+    except ValueError as e:
+        await _v6_error(interaction, "🎫 Cannot add", str(e))
+        return
+    channel = interaction.guild.get_channel(int(ticket["channel_id"])) \
+        if ticket.get("channel_id") else None
+    if channel is not None:
+        try:
+            await channel.set_permissions(
+                user, view_channel=True, send_messages=True,
+                read_message_history=True, attach_files=True)
+        except discord.HTTPException:
+            pass
+    await interaction.response.send_message(embed=_embed(
+        "🎫 Member added" if added else "🎫 Already in ticket",
+        f"{user.mention} can now see ticket #{ticket['number']}.",
+        colour=GREEN, footer_extra="Tickets"), ephemeral=True)
+
+
+@ticket_group.command(name="remove",
+                      description="Remove an added member from this ticket (staff)")
+@app_commands.describe(user="Member to remove",
+                       ticket_id="Ticket ID (default: this channel's ticket)")
+async def ticket_remove_cmd(interaction: discord.Interaction,
+                            user: discord.Member, ticket_id: int = None):
+    ticket = _resolve_ticket(interaction, ticket_id)
+    if ticket is None:
+        await _v6_error(interaction, "🎫 No ticket", "No ticket found here.")
+        return
+    if not _is_ticket_staff_member(interaction.user, interaction.guild_id, ticket):
+        await _v6_error(interaction, "🎫 Staff only",
+                        "Only staff can remove members from a ticket.")
+        return
+    try:
+        removed = phase1_store.remove_ticket_participant(ticket["id"], str(user.id))
+    except ValueError as e:
+        await _v6_error(interaction, "🎫 Cannot remove", str(e))
+        return
+    channel = interaction.guild.get_channel(int(ticket["channel_id"])) \
+        if ticket.get("channel_id") else None
+    if channel is not None and removed:
+        try:
+            await channel.set_permissions(user, overwrite=None)
+        except discord.HTTPException:
+            pass
+    await interaction.response.send_message(embed=_embed(
+        "🎫 Member removed" if removed else "🎫 Not a participant",
+        f"{user.mention} {'was removed from' if removed else 'is not an added participant in'} "
+        f"ticket #{ticket['number']}.",
+        colour=GREEN if removed else ORANGE, footer_extra="Tickets"),
+        ephemeral=True)
+
+
+@ticket_group.command(name="list", description="List tickets (staff: all, members: yours)")
+@app_commands.describe(status="Filter by status")
+@app_commands.choices(status=[
+    app_commands.Choice(name="open", value="open"),
+    app_commands.Choice(name="claimed", value="claimed"),
+    app_commands.Choice(name="closed", value="closed"),
+    app_commands.Choice(name="all", value="all"),
+])
+async def ticket_list_cmd(interaction: discord.Interaction,
+                          status: app_commands.Choice[str] = None):
+    value = status.value if status else "all"
+    rows = phase1_store.list_tickets(str(interaction.guild_id), value, 25)
+    if not _is_ticket_staff_member(interaction.user, interaction.guild_id):
+        rows = [r for r in rows
+                if str(r["opener_id"]) == str(interaction.user.id)]
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎫 Tickets", f"No {value} tickets found."), ephemeral=True)
+        return
+    lines = []
+    for r in rows[:20]:
+        channel = f"<#{r['channel_id']}>" if r["channel_id"] and r["status"] != "closed" else "—"
+        lines.append(
+            f"**#{r['number']}** `{r['status']}` {channel} · "
+            f"<@{r['opener_id']}> · {r['subject'] or 'Support ticket'} "
+            f"(id {r['id']})")
+    await interaction.response.send_message(embed=_embed(
+        f"🎫 Tickets ({value})", "\n".join(lines)[:4000],
+        footer_extra="Tickets"), ephemeral=True)
+
+
+@ticket_group.command(name="transcript",
+                      description="Download a ticket transcript (opener or staff)")
+@app_commands.describe(ticket_id="Ticket ID (default: this channel's ticket)")
+async def ticket_transcript_cmd(interaction: discord.Interaction,
+                                ticket_id: int = None):
+    ticket = _resolve_ticket(interaction, ticket_id)
+    if ticket is None:
+        await _v6_error(interaction, "🎫 No ticket", "No ticket found.")
+        return
+    if str(interaction.user.id) != str(ticket["opener_id"]) and \
+            not _is_ticket_staff_member(interaction.user, interaction.guild_id, ticket):
+        await _v6_error(interaction, "🎫 Not allowed",
+                        "Only the opener or staff can read this transcript.")
+        return
+    await interaction.response.defer(ephemeral=True)
+    text = await _ticket_transcript_text(interaction.guild, ticket)
+    await interaction.followup.send(
+        embed=_embed(f"📜 Ticket #{ticket['number']} transcript",
+                     "Attached as a text file.", colour=GREEN,
+                     footer_extra="Tickets"),
+        file=discord.File(io.BytesIO(text.encode("utf-8")),
+                          filename=f"ticket-{ticket['number']}-transcript.txt"),
+        ephemeral=True)
+
+
+bot.tree.add_command(ticket_group)
+
+
+# ----- Giveaways -----
+
+def _giveaway_embed(giveaway, entries=None, winners=None):
+    if entries is None:
+        entries = phase1_store.giveaway_entry_count(giveaway["id"])
+    status = giveaway["status"]
+    colour = GREEN if status == "active" else ORANGE if status == "ended" else RED
+    embed = _embed(
+        f"🎉 Giveaway #{giveaway['id']}: {giveaway['prize']}",
+        ("Tap **Enter** below, or use "
+         f"`/giveaway enter giveaway_id:{giveaway['id']}`."
+         if status == "active" else f"This giveaway is **{status}**."),
+        colour=colour, footer_extra="Giveaways")
+    embed.add_field(name="🏆 Winners", value=str(giveaway["winner_count"]),
+                    inline=True)
+    embed.add_field(name="🎟️ Entries", value=str(entries), inline=True)
+    embed.add_field(name="👤 Host", value=f"<@{giveaway['host_id']}>",
+                    inline=True)
+    if status == "active":
+        embed.add_field(
+            name="⏰ Ends",
+            value=f"<t:{int(giveaway['ends_ts'])}:R> "
+                  f"(<t:{int(giveaway['ends_ts'])}:f>)", inline=False)
+    if winners:
+        embed.add_field(
+            name="🎊 Winner(s)",
+            value=", ".join(f"<@{w['user_id']}>" for w in winners),
+            inline=False)
+    return embed
+
+
+async def _announce_giveaway_result(guild, giveaway, winners, reroll=False):
+    channel = None
+    if giveaway.get("channel_id"):
+        try:
+            channel = guild.get_channel(int(giveaway["channel_id"]))
+        except (TypeError, ValueError):
+            channel = None
+    if channel is None:
+        return
+    embed = _giveaway_embed(giveaway, winners=winners)
+    if winners:
+        text = (f"🎊 {'Reroll! ' if reroll else ''}Congratulations "
+                + ", ".join(f"<@{w['user_id']}>" for w in winners)
+                + f" — you won **{giveaway['prize']}**! "
+                  f"Host <@{giveaway['host_id']}> will contact you.")
+    else:
+        text = (f"🎉 Giveaway **{giveaway['prize']}** ended with no "
+                "entries, so there is no winner.")
+    try:
+        await channel.send(content=text, embed=embed)
+    except discord.HTTPException:
+        pass
+    # Refresh the original panel message (buttons off once ended).
+    if giveaway.get("message_id") and not reroll:
+        try:
+            message = await channel.fetch_message(int(giveaway["message_id"]))
+            await message.edit(embed=embed, view=None)
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+
+
+async def _end_giveaway_flow(guild, giveaway_id):
+    giveaway, winners = phase1_store.end_giveaway(giveaway_id)
+    await _announce_giveaway_result(guild, giveaway, winners)
+    return giveaway, winners
+
+
+async def _giveaway_loop():
+    """Auto-end due giveaways every 30s while the bot is online."""
+    while True:
+        try:
+            for giveaway in phase1_store.list_due_giveaways():
+                guild = bot.get_guild(int(giveaway["guild_id"])) \
+                    if str(giveaway["guild_id"]).isdigit() else None
+                if guild is None:
+                    # Mark ended in DB even if the guild is unreachable,
+                    # so it cannot loop forever.
+                    try:
+                        phase1_store.end_giveaway(giveaway["id"])
+                    except ValueError:
+                        pass
+                    continue
+                try:
+                    await _end_giveaway_flow(guild, giveaway["id"])
+                except ValueError:
+                    pass
+        except Exception as e:
+            print(f"Giveaway loop error: {e}")
+        await asyncio.sleep(30)
+
+
+giveaway_group = app_commands.Group(
+    name="giveaway", description="Giveaways: create, enter, end, reroll")
+
+
+@giveaway_group.command(name="create",
+                        description="Start a giveaway (Manage Messages)")
+@app_commands.describe(prize="What is being given away?",
+                       minutes="Length in minutes (1 to 43200 = 30 days)",
+                       winners="How many winners (1-20)",
+                       channel="Channel to post in (default: here)")
+async def giveaway_create_cmd(interaction: discord.Interaction, prize: str,
+                              minutes: int, winners: int = 1,
+                              channel: discord.TextChannel = None):
+    if not await _require_perm(interaction, "manage_messages",
+                               "Manage Messages"):
+        return
+    target = channel or interaction.channel
+    try:
+        giveaway = phase1_store.create_giveaway(
+            str(interaction.guild_id), str(interaction.user.id), prize,
+            minutes, winners, host_name=str(interaction.user),
+            channel_id=str(target.id))
+    except ValueError as e:
+        await _v6_error(interaction, "🎉 Giveaway not created", str(e))
+        return
+    view = _v6_view([("Enter giveaway",
+                      f"v6giveaway:enter:{giveaway['id']}",
+                      discord.ButtonStyle.success, "🎟️")])
+    try:
+        message = await target.send(
+            embed=_giveaway_embed(giveaway, entries=0), view=view)
+    except discord.HTTPException:
+        phase1_store.delete_giveaway(giveaway["id"])
+        await _v6_error(interaction, "🎉 Could not post",
+                        f"I cannot post in {target.mention}.")
+        return
+    phase1_store.set_giveaway_message(giveaway["id"], str(target.id),
+                                      str(message.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎉 Giveaway started",
+        f"**{giveaway['prize']}** in {target.mention}, ends "
+        f"<t:{int(giveaway['ends_ts'])}:R>. ID **{giveaway['id']}**.",
+        colour=GREEN, footer_extra="Giveaways"), ephemeral=True)
+
+
+async def _enter_giveaway_flow(interaction, giveaway_id):
+    try:
+        entered, total = phase1_store.enter_giveaway(
+            giveaway_id, str(interaction.user.id), str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🎟️ Cannot enter", str(e))
+        return
+    giveaway = phase1_store.get_giveaway(giveaway_id)
+    await interaction.response.send_message(embed=_embed(
+        "🎟️ You're in!" if entered else "🎟️ Already entered",
+        f"**{giveaway['prize']}** — {total} entr"
+        f"{'y' if total == 1 else 'ies'} so far. Ends "
+        f"<t:{int(giveaway['ends_ts'])}:R>.",
+        colour=GREEN, footer_extra="Giveaways"), ephemeral=True)
+
+
+@giveaway_group.command(name="enter", description="Enter a giveaway by ID")
+@app_commands.describe(giveaway_id="Giveaway ID from its embed")
+async def giveaway_enter_cmd(interaction: discord.Interaction,
+                             giveaway_id: int):
+    giveaway = phase1_store.get_giveaway(giveaway_id)
+    if giveaway is None or str(giveaway["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎟️ Not found",
+                        "No giveaway with that ID in this server.")
+        return
+    await _enter_giveaway_flow(interaction, giveaway_id)
+
+
+def _giveaway_manager_check(interaction, giveaway):
+    perms = interaction.user.guild_permissions
+    return is_giveaway_manager(interaction.user.id, giveaway,
+                               perms.manage_messages, perms.manage_guild)
+
+
+async def _giveaway_for_manager(interaction, giveaway_id):
+    giveaway = phase1_store.get_giveaway(giveaway_id)
+    if giveaway is None or str(giveaway["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎉 Not found",
+                        "No giveaway with that ID in this server.")
+        return None
+    if not _giveaway_manager_check(interaction, giveaway):
+        await _v6_error(interaction, "🎉 Host/mods only",
+                        "Only the host or a mod can do that.")
+        return None
+    return giveaway
+
+
+@giveaway_group.command(name="end",
+                        description="End a giveaway now and pick winners (host/mod)")
+@app_commands.describe(giveaway_id="Giveaway ID")
+async def giveaway_end_cmd(interaction: discord.Interaction,
+                           giveaway_id: int):
+    if await _giveaway_for_manager(interaction, giveaway_id) is None:
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        giveaway, winners = await _end_giveaway_flow(
+            interaction.guild, giveaway_id)
+    except ValueError as e:
+        await interaction.followup.send(
+            embed=_empty("🎉 Cannot end", str(e)), ephemeral=True)
+        return
+    await interaction.followup.send(embed=_embed(
+        "🎉 Giveaway ended",
+        ("Winner(s): " + ", ".join(f"<@{w['user_id']}>" for w in winners))
+        if winners else "No entries, so no winner.",
+        colour=GREEN, footer_extra="Giveaways"), ephemeral=True)
+
+
+@giveaway_group.command(name="reroll",
+                        description="Pick new winner(s), excluding past winners (host/mod)")
+@app_commands.describe(giveaway_id="Giveaway ID (must be ended)")
+async def giveaway_reroll_cmd(interaction: discord.Interaction,
+                              giveaway_id: int):
+    if await _giveaway_for_manager(interaction, giveaway_id) is None:
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        giveaway, winners, _round = phase1_store.reroll_giveaway(giveaway_id)
+    except ValueError as e:
+        await interaction.followup.send(
+            embed=_empty("🎉 Cannot reroll", str(e)), ephemeral=True)
+        return
+    await _announce_giveaway_result(interaction.guild, giveaway, winners,
+                                    reroll=True)
+    await interaction.followup.send(embed=_embed(
+        "🎉 Rerolled",
+        "New winner(s): " + ", ".join(f"<@{w['user_id']}>" for w in winners),
+        colour=GREEN, footer_extra="Giveaways"), ephemeral=True)
+
+
+@giveaway_group.command(name="cancel",
+                        description="Cancel an active giveaway (host/mod)")
+@app_commands.describe(giveaway_id="Giveaway ID")
+async def giveaway_cancel_cmd(interaction: discord.Interaction,
+                              giveaway_id: int):
+    giveaway = await _giveaway_for_manager(interaction, giveaway_id)
+    if giveaway is None:
+        return
+    try:
+        cancelled = phase1_store.cancel_giveaway(giveaway_id)
+    except ValueError as e:
+        await _v6_error(interaction, "🎉 Cannot cancel", str(e))
+        return
+    channel = interaction.guild.get_channel(int(cancelled["channel_id"])) \
+        if cancelled.get("channel_id") else None
+    if channel is not None:
+        try:
+            await channel.send(embed=_giveaway_embed(cancelled))
+            if cancelled.get("message_id"):
+                message = await channel.fetch_message(
+                    int(cancelled["message_id"]))
+                await message.edit(embed=_giveaway_embed(cancelled), view=None)
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+    await interaction.response.send_message(embed=_embed(
+        "🎉 Giveaway cancelled", f"**{cancelled['prize']}** was cancelled.",
+        colour=ORANGE, footer_extra="Giveaways"), ephemeral=True)
+
+
+@giveaway_group.command(name="list", description="List giveaways in this server")
+@app_commands.describe(status="Filter by status (default: active)")
+@app_commands.choices(status=[
+    app_commands.Choice(name="active", value="active"),
+    app_commands.Choice(name="ended", value="ended"),
+    app_commands.Choice(name="cancelled", value="cancelled"),
+    app_commands.Choice(name="all", value="all"),
+])
+async def giveaway_list_cmd(interaction: discord.Interaction,
+                            status: app_commands.Choice[str] = None):
+    value = status.value if status else "active"
+    rows = phase1_store.list_giveaways(str(interaction.guild_id), value, 20)
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎉 Giveaways", f"No {value} giveaways. "
+            "A mod can start one with `/giveaway create`."), ephemeral=True)
+        return
+    lines = []
+    for g in rows:
+        entries = phase1_store.giveaway_entry_count(g["id"])
+        when = (f"ends <t:{int(g['ends_ts'])}:R>"
+                if g["status"] == "active" else g["status"])
+        lines.append(f"**#{g['id']} {g['prize']}** — {entries} entries · "
+                     f"{g['winner_count']} winner(s) · {when} · "
+                     f"host <@{g['host_id']}>")
+    await interaction.response.send_message(embed=_embed(
+        f"🎉 Giveaways ({value})", "\n".join(lines)[:4000],
+        footer_extra="Giveaways"), ephemeral=True)
+
+
+bot.tree.add_command(giveaway_group)
+
+
+# ----- Button / reaction roles -----
+
+def _role_panel_embed(panel):
+    lines = []
+    for item in panel["items"]:
+        prefix = f"{item['emoji']} " if item["emoji"] else ""
+        lines.append(f"{prefix}**{item['label']}** — <@&{item['role_id']}>")
+    description = panel["description"] or \
+        "Tap a button to get the role; tap again to remove it."
+    if lines:
+        description += "\n\n" + "\n".join(lines)
+    else:
+        description += "\n\n_No roles yet — a mod adds them with `/roles add`._"
+    return _embed(f"🎭 {panel['title']}", description[:4000],
+                  footer_extra=f"Role panel #{panel['id']}")
+
+
+def _role_panel_view(panel):
+    buttons = []
+    for item in panel["items"]:
+        buttons.append((
+            item["label"], f"v6role:{panel['id']}:{item['role_id']}",
+            discord.ButtonStyle.primary, item["emoji"] or None))
+    return _v6_view(buttons) if buttons else None
+
+
+async def _refresh_role_panel(guild, panel):
+    """Edit the panel message to match DB; add missing reactions."""
+    if not panel.get("channel_id") or not panel.get("message_id"):
+        return False
+    try:
+        channel = guild.get_channel(int(panel["channel_id"]))
+        if channel is None:
+            return False
+        message = await channel.fetch_message(int(panel["message_id"]))
+        await message.edit(embed=_role_panel_embed(panel),
+                           view=_role_panel_view(panel))
+        for item in panel["items"]:
+            if item["emoji"]:
+                try:
+                    await message.add_reaction(item["emoji"])
+                except discord.HTTPException:
+                    pass
+        return True
+    except (discord.HTTPException, TypeError, ValueError):
+        return False
+
+
+async def _toggle_panel_role(interaction, panel_id, role_id):
+    guild = interaction.guild
+    panel = phase1_store.get_role_panel(panel_id)
+    if panel is None or str(panel["guild_id"]) != str(guild.id) or \
+            not any(str(i["role_id"]) == str(role_id) for i in panel["items"]):
+        await _v6_error(interaction, "🎭 Panel expired",
+                        "That role is no longer on this panel.")
+        return
+    role = guild.get_role(int(role_id)) if str(role_id).isdigit() else None
+    if role is None:
+        await _v6_error(interaction, "🎭 Role missing",
+                        "That role no longer exists in this server.")
+        return
+    me = guild.me
+    ok, reason = can_assign_role(
+        role.position, me.top_role.position if me else None,
+        is_everyone=(role.id == guild.id), is_managed=role.managed)
+    if not ok or me is None or not me.guild_permissions.manage_roles:
+        await _v6_error(
+            interaction, "🎭 Cannot assign",
+            reason or "I need **Manage Roles** (above that role) to do this.")
+        return
+    member = interaction.user
+    try:
+        if role in member.roles:
+            await member.remove_roles(role, reason="Universal Bot role panel")
+            text = f"Removed **{role.name}** from you."
+        else:
+            await member.add_roles(role, reason="Universal Bot role panel")
+            text = f"You now have **{role.name}**. Tap again to remove it."
+    except discord.HTTPException as e:
+        await _v6_error(interaction, "🎭 Cannot assign", f"Discord said: {e}")
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Role updated", text, colour=GREEN, footer_extra="Role panels"),
+        ephemeral=True)
+
+
+roles_group = app_commands.Group(
+    name="roles", description="Self-assignable button/reaction role panels")
+
+
+@roles_group.command(name="create",
+                     description="Create a role panel (Manage Server)")
+@app_commands.describe(title="Panel title", description="Panel description",
+                       channel="Channel to post in (default: here)")
+async def roles_create_cmd(interaction: discord.Interaction, title: str,
+                           description: str = None,
+                           channel: discord.TextChannel = None):
+    if not await _require_manage_server(interaction):
+        return
+    target = channel or interaction.channel
+    try:
+        panel = phase1_store.create_role_panel(
+            str(interaction.guild_id), title, description or "",
+            created_by=str(interaction.user.id), channel_id=str(target.id))
+    except ValueError as e:
+        await _v6_error(interaction, "🎭 Panel not created", str(e))
+        return
+    try:
+        message = await target.send(embed=_role_panel_embed(panel))
+    except discord.HTTPException:
+        phase1_store.delete_role_panel(panel["id"])
+        await _v6_error(interaction, "🎭 Could not post",
+                        f"I cannot post in {target.mention}.")
+        return
+    phase1_store.set_role_panel_message(panel["id"], str(target.id),
+                                        str(message.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Role panel created",
+        f"Panel **#{panel['id']}** posted in {target.mention}. Add roles "
+        f"with `/roles add panel_id:{panel['id']} role:@Role emoji:🔴`. "
+        "I need **Manage Roles** above every panel role.",
+        colour=GREEN, footer_extra="Role panels"), ephemeral=True)
+
+
+@roles_group.command(name="add",
+                     description="Add a role button/reaction to a panel (Manage Server)")
+@app_commands.describe(panel_id="Panel ID", role="Role members can self-assign",
+                       label="Button label (default: role name)",
+                       emoji="Optional emoji for reaction-role use")
+async def roles_add_cmd(interaction: discord.Interaction, panel_id: int,
+                        role: discord.Role, label: str = None,
+                        emoji: str = None):
+    if not await _require_manage_server(interaction):
+        return
+    panel = phase1_store.get_role_panel(panel_id)
+    if panel is None or str(panel["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎭 Not found",
+                        "No role panel with that ID in this server.")
+        return
+    me = interaction.guild.me
+    ok, reason = can_assign_role(
+        role.position, me.top_role.position if me else None,
+        is_everyone=(role.id == interaction.guild.id),
+        is_managed=role.managed)
+    if not ok:
+        await _v6_error(interaction, "🎭 Cannot add role", reason)
+        return
+    if me is None or not me.guild_permissions.manage_roles:
+        await _v6_error(interaction, "🎭 Missing permission",
+                        "I need **Manage Roles** above that role.")
+        return
+    try:
+        panel = phase1_store.add_role_panel_item(
+            panel_id, str(role.id), label=label, role_name=role.name,
+            emoji=emoji or "")
+    except ValueError as e:
+        await _v6_error(interaction, "🎭 Cannot add role", str(e))
+        return
+    refreshed = await _refresh_role_panel(interaction.guild, panel)
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Role added",
+        f"**{role.name}** is now on panel #{panel_id}"
+        + (" (button + reaction)." if emoji else " (button).")
+        + ("" if refreshed else
+           "\n⚠️ I could not edit the panel message — repost it with "
+           f"`/roles post panel_id:{panel_id}`."),
+        colour=GREEN, footer_extra="Role panels"), ephemeral=True)
+
+
+@roles_group.command(name="remove",
+                     description="Remove a role from a panel (Manage Server)")
+@app_commands.describe(panel_id="Panel ID", role="Role to remove")
+async def roles_remove_cmd(interaction: discord.Interaction, panel_id: int,
+                           role: discord.Role):
+    if not await _require_manage_server(interaction):
+        return
+    panel = phase1_store.get_role_panel(panel_id)
+    if panel is None or str(panel["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎭 Not found",
+                        "No role panel with that ID in this server.")
+        return
+    try:
+        panel = phase1_store.remove_role_panel_item(panel_id, str(role.id))
+    except ValueError as e:
+        await _v6_error(interaction, "🎭 Cannot remove", str(e))
+        return
+    await _refresh_role_panel(interaction.guild, panel)
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Role removed",
+        f"**{role.name}** was removed from panel #{panel_id}. Members who "
+        "already have it keep it.", colour=GREEN,
+        footer_extra="Role panels"), ephemeral=True)
+
+
+@roles_group.command(name="list", description="List role panels in this server")
+async def roles_list_cmd(interaction: discord.Interaction):
+    panels = phase1_store.list_role_panels(str(interaction.guild_id))
+    if not panels:
+        await interaction.response.send_message(embed=_empty(
+            "🎭 Role panels",
+            "No panels yet. A mod creates one with `/roles create`."),
+            ephemeral=True)
+        return
+    lines = []
+    for panel in panels:
+        roles = ", ".join(f"<@&{i['role_id']}>" for i in panel["items"]) \
+            or "no roles yet"
+        where = f"<#{panel['channel_id']}>" if panel["channel_id"] else "—"
+        lines.append(f"**#{panel['id']} {panel['title']}** in {where}\n{roles}")
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Role panels", "\n\n".join(lines)[:4000],
+        footer_extra="Role panels"), ephemeral=True)
+
+
+@roles_group.command(name="post",
+                     description="Repost a role panel message (Manage Server)")
+@app_commands.describe(panel_id="Panel ID",
+                       channel="Channel to post in (default: here)")
+async def roles_post_cmd(interaction: discord.Interaction, panel_id: int,
+                         channel: discord.TextChannel = None):
+    if not await _require_manage_server(interaction):
+        return
+    panel = phase1_store.get_role_panel(panel_id)
+    if panel is None or str(panel["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎭 Not found",
+                        "No role panel with that ID in this server.")
+        return
+    target = channel or interaction.channel
+    try:
+        message = await target.send(embed=_role_panel_embed(panel),
+                                    view=_role_panel_view(panel))
+        for item in panel["items"]:
+            if item["emoji"]:
+                try:
+                    await message.add_reaction(item["emoji"])
+                except discord.HTTPException:
+                    pass
+    except discord.HTTPException:
+        await _v6_error(interaction, "🎭 Could not post",
+                        f"I cannot post in {target.mention}.")
+        return
+    phase1_store.set_role_panel_message(panel_id, str(target.id),
+                                        str(message.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Panel reposted",
+        f"Panel #{panel_id} is now in {target.mention}. Reaction roles "
+        "work on this new message; old buttons still toggle too.",
+        colour=GREEN, footer_extra="Role panels"), ephemeral=True)
+
+
+@roles_group.command(name="delete",
+                     description="Delete a role panel (Manage Server)")
+@app_commands.describe(panel_id="Panel ID")
+async def roles_delete_cmd(interaction: discord.Interaction, panel_id: int):
+    if not await _require_manage_server(interaction):
+        return
+    panel = phase1_store.get_role_panel(panel_id)
+    if panel is None or str(panel["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🎭 Not found",
+                        "No role panel with that ID in this server.")
+        return
+    if panel.get("channel_id") and panel.get("message_id"):
+        try:
+            channel = interaction.guild.get_channel(int(panel["channel_id"]))
+            if channel is not None:
+                message = await channel.fetch_message(int(panel["message_id"]))
+                await message.delete()
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+    phase1_store.delete_role_panel(panel_id)
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Panel deleted",
+        f"Panel #{panel_id} deleted. Members keep roles they already have.",
+        colour=GREEN, footer_extra="Role panels"), ephemeral=True)
+
+
+bot.tree.add_command(roles_group)
+
+
+# ----- Persistent v6 buttons + reaction roles -----
+
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+    """Stable custom_id buttons survive restarts (no in-memory view)."""
+    if interaction.type != discord.InteractionType.component:
+        return
+    custom_id = (interaction.data or {}).get("custom_id", "")
+    if not custom_id.startswith("v6"):
+        return
+    try:
+        parts = custom_id.split(":")
+        if parts[:2] == ["v6ticket", "open"]:
+            await _open_ticket_for(interaction)
+        elif parts[:2] == ["v6ticket", "claim"] and len(parts) == 3:
+            ticket = phase1_store.get_ticket(int(parts[2]))
+            if ticket is None:
+                await _v6_error(interaction, "🎫 No ticket",
+                                "That ticket no longer exists.")
+            elif not _is_ticket_staff_member(
+                    interaction.user, interaction.guild_id):
+                await _v6_error(interaction, "🎫 Staff only",
+                                "You need Manage Messages or the support "
+                                "role to claim.")
+            else:
+                claimed = phase1_store.claim_ticket(
+                    ticket["id"], str(interaction.user.id),
+                    str(interaction.user))
+                await interaction.response.send_message(embed=_embed(
+                    f"🙋 Ticket #{claimed['number']} claimed",
+                    f"{interaction.user.mention} is handling this ticket.",
+                    colour=GREEN, footer_extra="Tickets"))
+        elif parts[:2] == ["v6ticket", "close"] and len(parts) == 3:
+            ticket = phase1_store.get_ticket(int(parts[2]))
+            if ticket is None:
+                await _v6_error(interaction, "🎫 No ticket",
+                                "That ticket no longer exists.")
+            else:
+                await _close_ticket_flow(interaction, ticket)
+        elif parts[:2] == ["v6giveaway", "enter"] and len(parts) == 3:
+            await _enter_giveaway_flow(interaction, int(parts[2]))
+        elif parts[0] == "v6role" and len(parts) == 3:
+            await _toggle_panel_role(interaction, int(parts[1]), parts[2])
+        elif parts[:2] == ["v6game", "trivia"] and len(parts) == 4:
+            await _trivia_button(interaction, int(parts[2]), int(parts[3]))
+    except ValueError as e:
+        try:
+            await _v6_error(interaction, "⚠️ Not done", str(e))
+        except discord.HTTPException:
+            pass
+    except Exception as e:
+        print(f"v6 button error: {e}")
+
+
+async def _reaction_role(payload, add):
+    if payload.guild_id is None or (bot.user and payload.user_id == bot.user.id):
+        return
+    item = phase1_store.find_role_by_message_emoji(
+        str(payload.message_id), str(payload.emoji))
+    if item is None or str(item["guild_id"]) != str(payload.guild_id):
+        return
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None:
+        return
+    member = payload.member or guild.get_member(payload.user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except discord.HTTPException:
+            return
+    if member.bot:
+        return
+    role = guild.get_role(int(item["role_id"])) \
+        if str(item["role_id"]).isdigit() else None
+    me = guild.me
+    if role is None or me is None or not me.guild_permissions.manage_roles:
+        return
+    ok, _reason = can_assign_role(
+        role.position, me.top_role.position,
+        is_everyone=(role.id == guild.id), is_managed=role.managed)
+    if not ok:
+        return
+    try:
+        if add and role not in member.roles:
+            await member.add_roles(role, reason="Universal Bot reaction role")
+        elif not add and role in member.roles:
+            await member.remove_roles(
+                role, reason="Universal Bot reaction role removed")
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    await _reaction_role(payload, add=True)
+    try:
+        await _starboard_check(payload)
+    except Exception as e:
+        print(f"Starboard error: {e}")
+
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+    await _reaction_role(payload, add=False)
+    try:
+        await _starboard_check(payload)
+    except Exception as e:
+        print(f"Starboard error: {e}")
+
+
+# ---------- Universal Bot v6 Phase 2: economy/shop/profile ----------
+# 3 top-level groups (/economy /shop /profile), 16 subcommands.
+
+def _coins(amount):
+    return f"🪙 **{int(amount):,}** {config.ECONOMY_CURRENCY_NAME}"
+
+
+def _achievements_text(guild_id, user_id, username=""):
+    _progress, newly = phase2_store.evaluate_achievements(
+        str(guild_id), str(user_id), username)
+    if not newly:
+        return ""
+    return "\n🏆 Achievement unlocked: " + ", ".join(
+        f"**{a['name']}**" for a in newly)
+
+
+def _balance_embed(member, account):
+    embed = _embed(
+        f"🪙 {member}'s balance", footer_extra="Economy")
+    embed.add_field(name="👛 Wallet", value=_coins(account["wallet"]),
+                    inline=True)
+    embed.add_field(name="🏦 Bank", value=_coins(account["bank"]),
+                    inline=True)
+    embed.add_field(name="💎 Net worth", value=_coins(account["net_worth"]),
+                    inline=True)
+    embed.add_field(name="📅 Daily streak",
+                    value=f"{account['daily_streak']} day(s)", inline=True)
+    embed.add_field(name="💼 Shifts worked",
+                    value=str(account["work_count"]), inline=True)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    return embed
+
+
+economy_group = app_commands.Group(
+    name="economy", description="Server coins: daily, work, bank, transfer")
+
+
+@economy_group.command(name="balance", description="Your wallet, bank and net worth")
+@app_commands.describe(user="Member to check (default: you)")
+async def economy_balance_cmd(interaction: discord.Interaction,
+                              user: discord.Member = None):
+    member = user or interaction.user
+    account = phase2_store.get_account(
+        str(interaction.guild_id), str(member.id), str(member))
+    await interaction.response.send_message(
+        embed=_balance_embed(member, account))
+
+
+@economy_group.command(name="daily", description="Claim your daily coins (UTC)")
+async def economy_daily_cmd(interaction: discord.Interaction):
+    try:
+        result = phase2_store.claim_daily(
+            str(interaction.guild_id), str(interaction.user.id),
+            str(interaction.user), base=config.ECONOMY_DAILY_AMOUNT)
+    except ValueError as e:
+        await _v6_error(interaction, "🪙 Daily", str(e))
+        return
+    text = (f"You claimed {_coins(result['amount'])} "
+            f"(streak: **{result['streak']}** day(s)).\n"
+            f"Wallet: {_coins(result['account']['wallet'])}")
+    text += _achievements_text(interaction.guild_id, interaction.user.id,
+                               str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "🪙 Daily claimed", text, colour=GREEN, footer_extra="Economy"))
+
+
+@economy_group.command(name="work", description="Work a shift for coins (1h cooldown)")
+async def economy_work_cmd(interaction: discord.Interaction):
+    try:
+        result = phase2_store.work(
+            str(interaction.guild_id), str(interaction.user.id),
+            str(interaction.user),
+            cooldown_seconds=config.ECONOMY_WORK_COOLDOWN_SECONDS)
+    except ValueError as e:
+        await _v6_error(interaction, "💼 Work", str(e))
+        return
+    text = (f"You worked as **{result['job']}** and earned "
+            f"{_coins(result['amount'])}.\n"
+            f"Wallet: {_coins(result['account']['wallet'])}")
+    text += _achievements_text(interaction.guild_id, interaction.user.id,
+                               str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "💼 Shift complete", text, colour=GREEN, footer_extra="Economy"))
+
+
+@economy_group.command(name="deposit", description="Move wallet coins to your bank")
+@app_commands.describe(amount="Amount, or 'all'")
+async def economy_deposit_cmd(interaction: discord.Interaction, amount: str):
+    try:
+        account = phase2_store.deposit(
+            str(interaction.guild_id), str(interaction.user.id), amount,
+            str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🏦 Deposit", str(e))
+        return
+    text = (f"Wallet {_coins(account['wallet'])} · "
+            f"Bank {_coins(account['bank'])}")
+    text += _achievements_text(interaction.guild_id, interaction.user.id,
+                               str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "🏦 Deposited", text, colour=GREEN, footer_extra="Economy"),
+        ephemeral=True)
+
+
+@economy_group.command(name="withdraw", description="Move bank coins to your wallet")
+@app_commands.describe(amount="Amount, or 'all'")
+async def economy_withdraw_cmd(interaction: discord.Interaction, amount: str):
+    try:
+        account = phase2_store.withdraw(
+            str(interaction.guild_id), str(interaction.user.id), amount,
+            str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🏦 Withdraw", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🏦 Withdrawn",
+        f"Wallet {_coins(account['wallet'])} · Bank {_coins(account['bank'])}",
+        colour=GREEN, footer_extra="Economy"), ephemeral=True)
+
+
+@economy_group.command(name="transfer", description="Send wallet coins to a member")
+@app_commands.describe(user="Member to pay", amount="Coins to send")
+async def economy_transfer_cmd(interaction: discord.Interaction,
+                               user: discord.Member, amount: int):
+    if user.bot:
+        await _v6_error(interaction, "🪙 Transfer", "Bots cannot hold coins.")
+        return
+    try:
+        result = phase2_store.transfer(
+            str(interaction.guild_id), str(interaction.user.id), str(user.id),
+            amount, str(interaction.user), str(user))
+    except ValueError as e:
+        await _v6_error(interaction, "🪙 Transfer", str(e))
+        return
+    text = (f"{interaction.user.mention} sent {_coins(amount)} to "
+            f"{user.mention}.")
+    text += _achievements_text(interaction.guild_id, interaction.user.id,
+                               str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "🎁 Coins sent", text, colour=GREEN, footer_extra="Economy"))
+
+
+@economy_group.command(name="leaderboard", description="Richest members in this server")
+async def economy_leaderboard_cmd(interaction: discord.Interaction):
+    rows = phase2_store.leaderboard(str(interaction.guild_id), 10)
+    if not rows or rows[0]["net_worth"] == 0:
+        await interaction.response.send_message(embed=_empty(
+            "🪙 Rich list", "Nobody has coins yet — try `/economy daily`."),
+            ephemeral=True)
+        return
+    lines = [
+        f"{_rank(i + 1)} <@{r['user_id']}> — {_coins(r['net_worth'])} "
+        f"(wallet {r['wallet']:,} · bank {r['bank']:,})"
+        for i, r in enumerate(rows)]
+    await interaction.response.send_message(embed=_embed(
+        "🪙 Rich list", "\n".join(lines), footer_extra="Economy"))
+
+
+bot.tree.add_command(economy_group)
+
+shop_group = app_commands.Group(
+    name="shop", description="Server shop: buy items and roles with coins")
+
+
+@shop_group.command(name="list", description="Items for sale in this server")
+async def shop_list_cmd(interaction: discord.Interaction):
+    items = phase2_store.list_shop_items(str(interaction.guild_id))
+    if not items:
+        await interaction.response.send_message(embed=_empty(
+            "🛒 Shop", "The shop is empty. A mod adds items with "
+            "`/shop add`."), ephemeral=True)
+        return
+    lines = []
+    for item in items:
+        stock = "unlimited" if item["stock"] == -1 else f"{item['stock']} left"
+        role = f" · grants <@&{item['role_id']}>" if item["role_id"] else ""
+        lines.append(
+            f"**#{item['id']} {item['name']}** — {_coins(item['price'])} "
+            f"· {stock}{role}"
+            + (f"\n{item['description']}" if item["description"] else ""))
+    await interaction.response.send_message(embed=_embed(
+        "🛒 Server shop", "\n".join(lines)[:4000]
+        + "\n\nBuy with `/shop buy item_id:<id>`.",
+        footer_extra="Shop"))
+
+
+@shop_group.command(name="add", description="Add a shop item (Manage Server)")
+@app_commands.describe(name="Item name", price="Price in coins",
+                       description="Item description",
+                       role="Optional role granted on purchase",
+                       stock="Stock count, -1 = unlimited (default)")
+async def shop_add_cmd(interaction: discord.Interaction, name: str,
+                       price: int, description: str = None,
+                       role: discord.Role = None, stock: int = -1):
+    if not await _require_manage_server(interaction):
+        return
+    if role is not None:
+        me = interaction.guild.me
+        ok, reason = can_assign_role(
+            role.position, me.top_role.position if me else None,
+            is_everyone=(role.id == interaction.guild.id),
+            is_managed=role.managed)
+        if not ok:
+            await _v6_error(interaction, "🛒 Cannot add item", reason)
+            return
+    try:
+        item = phase2_store.add_shop_item(
+            str(interaction.guild_id), name, price, description or "",
+            role_id=str(role.id) if role else None, stock=stock,
+            created_by=str(interaction.user.id))
+    except ValueError as e:
+        await _v6_error(interaction, "🛒 Cannot add item", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🛒 Item added",
+        f"**#{item['id']} {item['name']}** — {_coins(item['price'])}"
+        + (f", grants {role.mention}" if role else "") + ".",
+        colour=GREEN, footer_extra="Shop"), ephemeral=True)
+
+
+@shop_group.command(name="remove", description="Remove a shop item (Manage Server)")
+@app_commands.describe(item_id="Item ID from /shop list")
+async def shop_remove_cmd(interaction: discord.Interaction, item_id: int):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        phase2_store.remove_shop_item(str(interaction.guild_id), item_id)
+    except ValueError as e:
+        await _v6_error(interaction, "🛒 Cannot remove", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🛒 Item removed", f"Item #{item_id} is no longer for sale. "
+        "Owners keep it in their inventory.",
+        colour=GREEN, footer_extra="Shop"), ephemeral=True)
+
+
+@shop_group.command(name="buy", description="Buy a shop item with wallet coins")
+@app_commands.describe(item_id="Item ID from /shop list", qty="Quantity")
+async def shop_buy_cmd(interaction: discord.Interaction, item_id: int,
+                       qty: int = 1):
+    item = phase2_store.get_shop_item(item_id)
+    role = None
+    if item is not None and item.get("role_id"):
+        role = interaction.guild.get_role(int(item["role_id"])) \
+            if str(item["role_id"]).isdigit() else None
+        me = interaction.guild.me
+        if role is None or me is None or \
+                not me.guild_permissions.manage_roles:
+            await _v6_error(
+                interaction, "🛒 Cannot buy",
+                "That item grants a role I cannot assign right now "
+                "(missing role or Manage Roles). No coins were taken.")
+            return
+        ok, reason = can_assign_role(
+            role.position, me.top_role.position,
+            is_everyone=(role.id == interaction.guild.id),
+            is_managed=role.managed)
+        if not ok:
+            await _v6_error(interaction, "🛒 Cannot buy",
+                            reason + " No coins were taken.")
+            return
+    try:
+        result = phase2_store.buy_item(
+            str(interaction.guild_id), str(interaction.user.id), item_id,
+            qty=qty, username=str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🛒 Cannot buy", str(e))
+        return
+    role_text = ""
+    if role is not None:
+        try:
+            await interaction.user.add_roles(
+                role, reason="Universal Bot shop purchase")
+            role_text = f"\nYou received the {role.mention} role."
+        except discord.HTTPException:
+            role_text = ("\n⚠️ Coins were taken but the role grant failed — "
+                         "ask a mod to grant it manually.")
+    text = (f"You bought **{result['qty']}× {result['item']['name']}** "
+            f"for {_coins(result['total'])}.{role_text}\n"
+            f"Wallet: {_coins(result['account']['wallet'])}")
+    text += _achievements_text(interaction.guild_id, interaction.user.id,
+                               str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "🛒 Purchase complete", text, colour=GREEN, footer_extra="Shop"))
+
+
+@shop_group.command(name="inventory", description="Items you own")
+@app_commands.describe(user="Member to check (default: you)")
+async def shop_inventory_cmd(interaction: discord.Interaction,
+                             user: discord.Member = None):
+    member = user or interaction.user
+    rows = phase2_store.list_inventory(str(interaction.guild_id),
+                                       str(member.id))
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎒 Inventory", f"{member.mention} owns nothing yet. "
+            "See `/shop list`."), ephemeral=True)
+        return
+    lines = [f"**{r['qty']}× {r['name']}** (#{r['id']})" for r in rows]
+    await interaction.response.send_message(embed=_embed(
+        f"🎒 {member}'s inventory", "\n".join(lines),
+        footer_extra="Shop"))
+
+
+bot.tree.add_command(shop_group)
+
+profile_group = app_commands.Group(
+    name="profile", description="Member profiles, bios and achievements")
+
+
+@profile_group.command(name="view", description="View a member profile card")
+@app_commands.describe(user="Member to view (default: you)")
+async def profile_view_cmd(interaction: discord.Interaction,
+                           user: discord.Member = None):
+    member = user or interaction.user
+    profile = phase2_store.get_profile(str(interaction.guild_id),
+                                       str(member.id))
+    account = phase2_store.get_account(str(interaction.guild_id),
+                                       str(member.id), str(member))
+    progress, _newly = phase2_store.evaluate_achievements(
+        str(interaction.guild_id), str(member.id), str(member))
+    unlocked = [a for a in progress if a["unlocked"]]
+    rank = universal_store.get_rank(str(interaction.guild_id), str(member.id))
+    colour = parse_color(profile["color"]) if profile["color"] else BLURPLE
+    embed = _embed(
+        f"👤 {member}",
+        profile["bio"] or "_No bio yet — set one with `/profile bio`._",
+        colour=colour, footer_extra="Profile")
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="⭐ Level",
+                    value=f"**{rank['level']}** ({rank['xp']:,} XP)",
+                    inline=True)
+    embed.add_field(name="🪙 Net worth", value=_coins(account["net_worth"]),
+                    inline=True)
+    embed.add_field(name="🏆 Achievements",
+                    value=f"**{len(unlocked)}/{len(progress)}**",
+                    inline=True)
+    if unlocked:
+        embed.add_field(name="🏅 Unlocked",
+                        value=", ".join(a["name"] for a in unlocked),
+                        inline=False)
+    if member.joined_at:
+        embed.add_field(name="📅 Joined",
+                        value=_date_text(member.joined_at), inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@profile_group.command(name="bio", description="Set your profile bio")
+@app_commands.describe(text="Your bio (max 300 chars, empty clears)")
+async def profile_bio_cmd(interaction: discord.Interaction, text: str = ""):
+    try:
+        profile = phase2_store.set_profile(
+            str(interaction.guild_id), str(interaction.user.id), bio=text)
+    except ValueError as e:
+        await _v6_error(interaction, "👤 Bio", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "👤 Bio updated",
+        profile["bio"] or "Your bio was cleared.",
+        colour=GREEN, footer_extra="Profile"), ephemeral=True)
+
+
+@profile_group.command(name="color",
+                       description="Set your profile card colour")
+@app_commands.describe(color="Hex colour like #FF0000, empty clears")
+async def profile_color_cmd(interaction: discord.Interaction,
+                            color: str = ""):
+    try:
+        profile = phase2_store.set_profile(
+            str(interaction.guild_id), str(interaction.user.id), color=color)
+    except ValueError as e:
+        await _v6_error(interaction, "🎨 Colour", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎨 Colour updated",
+        f"Profile colour: **{profile['color'] or 'default'}**",
+        colour=parse_color(profile["color"]) if profile["color"] else GREEN,
+        footer_extra="Profile"), ephemeral=True)
+
+
+@profile_group.command(name="achievements",
+                       description="Achievement progress and unlocks")
+@app_commands.describe(user="Member to check (default: you)")
+async def profile_achievements_cmd(interaction: discord.Interaction,
+                                   user: discord.Member = None):
+    member = user or interaction.user
+    progress, _newly = phase2_store.evaluate_achievements(
+        str(interaction.guild_id), str(member.id), str(member))
+    lines = []
+    for a in progress:
+        pct = round(a["current"] / a["threshold"] * 100) if a["threshold"] else 100
+        mark = "✅" if a["unlocked"] else "⬜"
+        lines.append(
+            f"{mark} **{a['name']}** — {a['description']}\n"
+            f"`{_pct_bar(pct)}` {a['current']:,}/{a['threshold']:,}")
+    await interaction.response.send_message(embed=_embed(
+        f"🏆 {member}'s achievements", "\n".join(lines),
+        footer_extra="Profile"))
+
+
+bot.tree.add_command(profile_group)
+
+
+# ---------- Universal Bot v6 Phase 3: starboard/birthdays/tempvoice/invites ----------
+# 4 top-level groups, 17 subcommands.
+
+async def _starboard_check(payload):
+    if payload.guild_id is None:
+        return
+    cfg = phase3_store.get_starboard_config(str(payload.guild_id))
+    if not cfg["enabled"] or not cfg.get("channel_id"):
+        return
+    if str(payload.emoji) != cfg["emoji"]:
+        return
+    if str(payload.channel_id) == str(cfg["channel_id"]):
+        return  # never starboard the starboard
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None:
+        return
+    channel = guild.get_channel(payload.channel_id)
+    star_channel = guild.get_channel(int(cfg["channel_id"])) \
+        if str(cfg["channel_id"]).isdigit() else None
+    if channel is None or star_channel is None:
+        return
+    try:
+        message = await channel.fetch_message(payload.message_id)
+    except discord.HTTPException:
+        return
+    if message.author.bot:
+        return
+    count = 0
+    for reaction in message.reactions:
+        if str(reaction.emoji) == cfg["emoji"]:
+            count = reaction.count
+            break
+    existing = phase3_store.get_starboard_post(
+        str(guild.id), str(message.id))
+    action = starboard_action(count, cfg["threshold"], existing is not None)
+    if action == "none":
+        return
+    if action == "delete":
+        try:
+            posted = await star_channel.fetch_message(
+                int(existing["starboard_message_id"]))
+            await posted.delete()
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+        phase3_store.delete_starboard_post(str(guild.id), str(message.id))
+        return
+    embed = _embed(
+        f"{cfg['emoji']} {count} · Starboard",
+        (message.content or "")[:2000] or "_No text (attachment/embed)_",
+        colour=ORANGE, footer_extra="Starboard")
+    embed.set_author(name=str(message.author),
+                     icon_url=message.author.display_avatar.url)
+    embed.add_field(name="🔗 Original",
+                    value=f"[Jump to message]({message.jump_url}) "
+                          f"in {channel.mention}", inline=False)
+    for attachment in message.attachments:
+        if (attachment.content_type or "").startswith("image/"):
+            embed.set_image(url=attachment.url)
+            break
+    if action == "post":
+        try:
+            posted = await star_channel.send(embed=embed)
+        except discord.HTTPException:
+            return
+        phase3_store.record_starboard_post(
+            str(guild.id), str(channel.id), str(message.id),
+            str(posted.id), str(message.author.id), count)
+    else:  # update count on the existing post
+        phase3_store.update_star_count(str(guild.id), str(message.id), count)
+        try:
+            posted = await star_channel.fetch_message(
+                int(existing["starboard_message_id"]))
+            await posted.edit(embed=embed)
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+
+
+async def _birthday_loop():
+    """Announce today's birthdays (UTC), checked every 30 minutes."""
+    while True:
+        try:
+            for row in phase3_store.birthdays_today():
+                guild = bot.get_guild(int(row["guild_id"])) \
+                    if str(row["guild_id"]).isdigit() else None
+                if guild is None:
+                    continue
+                cfg = phase3_store.get_birthday_config(row["guild_id"])
+                if not cfg["enabled"] or not cfg.get("channel_id"):
+                    continue
+                channel = guild.get_channel(int(cfg["channel_id"])) \
+                    if str(cfg["channel_id"]).isdigit() else None
+                if channel is None:
+                    continue
+                age = ""
+                if row.get("year"):
+                    age = f" Turning **{datetime.now(timezone.utc).year - row['year']}**!"
+                try:
+                    await channel.send(
+                        content=f"🎂 <@{row['user_id']}>",
+                        embed=_embed(
+                            "🎂 Happy birthday!",
+                            f"Happy birthday <@{row['user_id']}>!{age} "
+                            "Have an amazing day 🎉",
+                            colour=GREEN, footer_extra="Birthdays"))
+                    phase3_store.mark_birthday_announced(
+                        row["guild_id"], row["user_id"])
+                except discord.HTTPException:
+                    pass
+        except Exception as e:
+            print(f"Birthday loop error: {e}")
+        await asyncio.sleep(1800)
+
+
+async def _snapshot_invites(guild):
+    """Cache invite uses. Needs Manage Server; silently skips without."""
+    try:
+        invites = await guild.invites()
+    except (discord.HTTPException, discord.Forbidden):
+        return None
+    rows = [{"code": inv.code, "uses": inv.uses or 0,
+             "inviter_id": str(inv.inviter.id) if inv.inviter else ""}
+            for inv in invites]
+    phase3_store.replace_invite_snapshot(str(guild.id), rows)
+    return rows
+
+
+async def _detect_invite(member):
+    guild = member.guild
+    before = {code: row["uses"] for code, row in
+              phase3_store.get_invite_snapshot(str(guild.id)).items()}
+    rows = await _snapshot_invites(guild)
+    if rows is None:
+        phase3_store.credit_invite(str(guild.id), "", member_id=str(member.id))
+        return
+    after = {r["code"]: r["uses"] for r in rows}
+    code = find_used_invite(before, after)
+    inviter_id, inviter_name = "", ""
+    if code:
+        match = next((r for r in rows if r["code"] == code), None)
+        if match and match["inviter_id"]:
+            inviter_id = match["inviter_id"]
+            inviter = guild.get_member(int(inviter_id)) \
+                if inviter_id.isdigit() else None
+            inviter_name = str(inviter) if inviter else ""
+    phase3_store.credit_invite(
+        str(guild.id), inviter_id, inviter_name,
+        member_id=str(member.id), code=code or "")
+
+
+async def _tempvoice_update(member, before, after):
+    guild = member.guild
+    if guild is None or member.bot:
+        return
+    cfg = phase3_store.get_tempvoice_config(str(guild.id))
+    # Join-to-create: entering the hub spawns a personal channel.
+    if after.channel is not None and cfg.get("hub_channel_id") and \
+            str(after.channel.id) == str(cfg["hub_channel_id"]):
+        me = guild.me
+        if me is not None and me.guild_permissions.manage_channels:
+            category = None
+            if cfg.get("category_id"):
+                found = guild.get_channel(int(cfg["category_id"])) \
+                    if str(cfg["category_id"]).isdigit() else None
+                if isinstance(found, discord.CategoryChannel):
+                    category = found
+            if category is None:
+                category = after.channel.category
+            try:
+                channel = await guild.create_voice_channel(
+                    render_tempvoice_name(cfg["name_template"],
+                                          member.display_name),
+                    category=category,
+                    user_limit=cfg["default_limit"] or 0,
+                    reason=f"Temp voice for {member}")
+                phase3_store.register_tempvoice(
+                    str(channel.id), str(guild.id), str(member.id))
+                await member.move_to(channel)
+            except discord.HTTPException:
+                pass
+    # Empty temp channels delete themselves.
+    if before.channel is not None and \
+            (after.channel is None or before.channel.id != after.channel.id):
+        row = phase3_store.get_tempvoice(str(before.channel.id))
+        if row is not None and len(before.channel.members) == 0:
+            phase3_store.remove_tempvoice(str(before.channel.id))
+            try:
+                await before.channel.delete(reason="Temp voice empty")
+            except discord.HTTPException:
+                pass
+
+
+starboard_group = app_commands.Group(
+    name="starboard", description="Starboard: best messages, pinned by reactions")
+
+
+@starboard_group.command(name="setup",
+                         description="Set starboard channel/threshold/emoji (Manage Server)")
+@app_commands.describe(channel="Channel starred messages post to",
+                       threshold="Reactions needed (1-50, default 3)",
+                       emoji="Reaction emoji (default ⭐)")
+async def starboard_setup_cmd(interaction: discord.Interaction,
+                              channel: discord.TextChannel = None,
+                              threshold: int = None, emoji: str = None):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        cfg = phase3_store.set_starboard_config(
+            str(interaction.guild_id),
+            channel_id=str(channel.id) if channel else None,
+            threshold=threshold, emoji=emoji)
+    except ValueError as e:
+        await _v6_error(interaction, "⭐ Starboard", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Starboard set up",
+        f"Messages with **{cfg['threshold']}× {cfg['emoji']}** post to "
+        + (f"<#{cfg['channel_id']}>" if cfg["channel_id"]
+           else "— set a channel to enable posting")
+        + ".", colour=GREEN, footer_extra="Starboard"), ephemeral=True)
+
+
+@starboard_group.command(name="config", description="Show starboard setup")
+async def starboard_config_cmd(interaction: discord.Interaction):
+    cfg = phase3_store.get_starboard_config(str(interaction.guild_id))
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Starboard config",
+        f"Channel: {f'<#{cfg['channel_id']}>' if cfg['channel_id'] else 'not set'}\n"
+        f"Threshold: **{cfg['threshold']}** · Emoji: {cfg['emoji']} · "
+        f"Enabled: **{'yes' if cfg['enabled'] else 'no'}**",
+        footer_extra="Starboard"), ephemeral=True)
+
+
+@starboard_group.command(name="top", description="Most-starred messages")
+async def starboard_top_cmd(interaction: discord.Interaction):
+    rows = phase3_store.top_starred(str(interaction.guild_id), 10)
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "⭐ Starboard", "Nothing starred yet. React to a great "
+            "message to start."), ephemeral=True)
+        return
+    cfg = phase3_store.get_starboard_config(str(interaction.guild_id))
+    lines = []
+    for i, r in enumerate(rows):
+        link = (f"https://discord.com/channels/{interaction.guild_id}/"
+                f"{r['source_channel_id']}/{r['source_message_id']}")
+        lines.append(f"{_rank(i + 1)} {cfg['emoji']} **{r['star_count']}** · "
+                     f"<@{r['author_id']}> · [message]({link})")
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Top starred", "\n".join(lines), footer_extra="Starboard"))
+
+
+bot.tree.add_command(starboard_group)
+
+birthday_group = app_commands.Group(
+    name="birthday", description="Birthdays: set yours, celebrate everyone's")
+
+
+@birthday_group.command(name="setup",
+                        description="Set birthday announcement channel (Manage Server)")
+@app_commands.describe(channel="Channel birthday wishes post to")
+async def birthday_setup_cmd(interaction: discord.Interaction,
+                             channel: discord.TextChannel):
+    if not await _require_manage_server(interaction):
+        return
+    phase3_store.set_birthday_config(str(interaction.guild_id),
+                                     channel_id=str(channel.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎂 Birthdays set up",
+        f"Birthday wishes will post in {channel.mention} (UTC date). "
+        "Members set theirs with `/birthday set`.",
+        colour=GREEN, footer_extra="Birthdays"), ephemeral=True)
+
+
+@birthday_group.command(name="set", description="Set your birthday")
+@app_commands.describe(month="Month (1-12)", day="Day of month",
+                       year="Optional birth year (shows age)")
+async def birthday_set_cmd(interaction: discord.Interaction, month: int,
+                           day: int, year: int = None):
+    try:
+        row = phase3_store.set_birthday(
+            str(interaction.guild_id), str(interaction.user.id), month, day,
+            year, str(interaction.user))
+    except ValueError as e:
+        await _v6_error(interaction, "🎂 Birthday", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎂 Birthday saved",
+        f"Your birthday: **{birthday_text(row['month'], row['day'], row['year'])}** "
+        f"(in {days_until_birthday(row['month'], row['day'])} day(s)).",
+        colour=GREEN, footer_extra="Birthdays"), ephemeral=True)
+
+
+@birthday_group.command(name="remove", description="Remove your birthday")
+async def birthday_remove_cmd(interaction: discord.Interaction):
+    removed = phase3_store.remove_birthday(
+        str(interaction.guild_id), str(interaction.user.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎂 Birthday removed" if removed else "🎂 No birthday set",
+        "Your birthday was removed." if removed else
+        "You have no birthday saved in this server.",
+        colour=GREEN if removed else ORANGE, footer_extra="Birthdays"),
+        ephemeral=True)
+
+
+@birthday_group.command(name="list", description="All saved birthdays")
+async def birthday_list_cmd(interaction: discord.Interaction):
+    rows = phase3_store.list_birthdays(str(interaction.guild_id))
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎂 Birthdays", "No birthdays saved yet — `/birthday set`."),
+            ephemeral=True)
+        return
+    lines = [
+        f"🎂 <@{r['user_id']}> — {birthday_text(r['month'], r['day'])} "
+        f"({'today! 🎉' if r['days_until'] == 0 else f'in {r['days_until']}d'})"
+        for r in rows[:25]]
+    await interaction.response.send_message(embed=_embed(
+        "🎂 Birthdays", "\n".join(lines), footer_extra="Birthdays"))
+
+
+@birthday_group.command(name="upcoming", description="Next birthdays coming up")
+async def birthday_upcoming_cmd(interaction: discord.Interaction):
+    rows = phase3_store.list_birthdays(str(interaction.guild_id), limit=10)
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎂 Upcoming birthdays", "No birthdays saved yet."),
+            ephemeral=True)
+        return
+    lines = [
+        f"{'🎉 **Today**' if r['days_until'] == 0 else f'In **{r['days_until']}d**'}"
+        f" — <@{r['user_id']}> ({birthday_text(r['month'], r['day'])})"
+        for r in rows]
+    await interaction.response.send_message(embed=_embed(
+        "🎂 Upcoming birthdays", "\n".join(lines),
+        footer_extra="Birthdays"))
+
+
+bot.tree.add_command(birthday_group)
+
+tempvoice_group = app_commands.Group(
+    name="tempvoice", description="Join-to-create temporary voice channels")
+
+
+@tempvoice_group.command(name="setup",
+                         description="Set join-to-create hub (Manage Server)")
+@app_commands.describe(hub="Voice channel members join to spawn their own",
+                       category="Category for temp channels (default: hub's)",
+                       name_template="Name template, {user} = member name",
+                       default_limit="Default user limit, 0 = unlimited")
+async def tempvoice_setup_cmd(interaction: discord.Interaction,
+                              hub: discord.VoiceChannel = None,
+                              category: discord.CategoryChannel = None,
+                              name_template: str = None,
+                              default_limit: int = None):
+    if not await _require_manage_server(interaction):
+        return
+    if hub is None and category is None and name_template is None \
+            and default_limit is None:
+        cfg = phase3_store.get_tempvoice_config(str(interaction.guild_id))
+        await interaction.response.send_message(embed=_embed(
+            "🎙️ Temp voice setup",
+            f"Hub: {f'<#{cfg['hub_channel_id']}>' if cfg['hub_channel_id'] else 'not set'}\n"
+            f"Name: `{cfg['name_template']}` · Default limit: "
+            f"**{cfg['default_limit'] or 'unlimited'}**\n"
+            "Set with `/tempvoice setup hub:#join-to-create`. "
+            "I need **Manage Channels** + **Move Members**.",
+            footer_extra="Temp voice"), ephemeral=True)
+        return
+    try:
+        cfg = phase3_store.set_tempvoice_config(
+            str(interaction.guild_id),
+            hub_channel_id=str(hub.id) if hub else None,
+            category_id=str(category.id) if category else None,
+            name_template=name_template, default_limit=default_limit)
+    except ValueError as e:
+        await _v6_error(interaction, "🎙️ Temp voice", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎙️ Temp voice set up",
+        f"Join <#{cfg['hub_channel_id']}> to spawn your own channel "
+        f"(`{cfg['name_template']}`). Empty channels delete themselves. "
+        "Owners: `/tempvoice name/limit/lock/unlock`.",
+        colour=GREEN, footer_extra="Temp voice"), ephemeral=True)
+
+
+def _tempvoice_for_owner(interaction):
+    """(row, channel, error) for owner commands in a temp channel."""
+    row = phase3_store.get_tempvoice(str(interaction.channel_id))
+    # Slash commands can run from text chat; also accept the voice
+    # channel the member is currently in.
+    if row is None and interaction.user.voice and \
+            interaction.user.voice.channel is not None:
+        row = phase3_store.get_tempvoice(
+            str(interaction.user.voice.channel.id))
+    if row is None or str(row["guild_id"]) != str(interaction.guild_id):
+        return None, None, ("Join your temp voice channel first, then "
+                            "run this command.")
+    perms = interaction.user.guild_permissions
+    if not can_manage_tempvoice(interaction.user.id, row,
+                                perms.manage_channels):
+        return None, None, "Only the channel owner (or Manage Channels) can do that."
+    channel = interaction.guild.get_channel(int(row["channel_id"])) \
+        if str(row["channel_id"]).isdigit() else None
+    if channel is None:
+        return None, None, "That temp channel no longer exists."
+    return row, channel, None
+
+
+@tempvoice_group.command(name="name", description="Rename your temp voice channel")
+@app_commands.describe(name="New channel name")
+async def tempvoice_name_cmd(interaction: discord.Interaction, name: str):
+    row, channel, error = _tempvoice_for_owner(interaction)
+    if error:
+        await _v6_error(interaction, "🎙️ Temp voice", error)
+        return
+    clean = render_tempvoice_name(name, interaction.user.display_name)
+    try:
+        await channel.edit(name=clean)
+    except discord.HTTPException as e:
+        await _v6_error(interaction, "🎙️ Temp voice", f"Discord said: {e}")
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎙️ Renamed", f"Your channel is now **{clean}**.",
+        colour=GREEN, footer_extra="Temp voice"), ephemeral=True)
+
+
+@tempvoice_group.command(name="limit", description="Set your temp channel user limit")
+@app_commands.describe(limit="0 = unlimited, max 99")
+async def tempvoice_limit_cmd(interaction: discord.Interaction, limit: int):
+    row, channel, error = _tempvoice_for_owner(interaction)
+    if error:
+        await _v6_error(interaction, "🎙️ Temp voice", error)
+        return
+    try:
+        limit = validate_voice_limit(limit)
+        await channel.edit(user_limit=limit)
+    except (ValueError, discord.HTTPException) as e:
+        await _v6_error(interaction, "🎙️ Temp voice", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎙️ Limit set",
+        f"User limit: **{limit or 'unlimited'}**.",
+        colour=GREEN, footer_extra="Temp voice"), ephemeral=True)
+
+
+@tempvoice_group.command(name="lock", description="Lock your temp channel (no new joins)")
+async def tempvoice_lock_cmd(interaction: discord.Interaction):
+    row, channel, error = _tempvoice_for_owner(interaction)
+    if error:
+        await _v6_error(interaction, "🎙️ Temp voice", error)
+        return
+    try:
+        await channel.set_permissions(
+            interaction.guild.default_role, connect=False)
+        phase3_store.set_tempvoice_locked(row["channel_id"], True)
+    except discord.HTTPException as e:
+        await _v6_error(interaction, "🎙️ Temp voice", f"Discord said: {e}")
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🔒 Locked", "Nobody new can join your channel. "
+        "`/tempvoice unlock` to reopen.",
+        colour=GREEN, footer_extra="Temp voice"), ephemeral=True)
+
+
+@tempvoice_group.command(name="unlock", description="Unlock your temp channel")
+async def tempvoice_unlock_cmd(interaction: discord.Interaction):
+    row, channel, error = _tempvoice_for_owner(interaction)
+    if error:
+        await _v6_error(interaction, "🎙️ Temp voice", error)
+        return
+    try:
+        await channel.set_permissions(
+            interaction.guild.default_role, overwrite=None)
+        phase3_store.set_tempvoice_locked(row["channel_id"], False)
+    except discord.HTTPException as e:
+        await _v6_error(interaction, "🎙️ Temp voice", f"Discord said: {e}")
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🔓 Unlocked", "Anyone can join your channel again.",
+        colour=GREEN, footer_extra="Temp voice"), ephemeral=True)
+
+
+@tempvoice_group.command(name="claim",
+                         description="Claim ownership if the owner left")
+async def tempvoice_claim_cmd(interaction: discord.Interaction):
+    voice = interaction.user.voice
+    if voice is None or voice.channel is None:
+        await _v6_error(interaction, "🎙️ Temp voice",
+                        "Join the temp voice channel first.")
+        return
+    row = phase3_store.get_tempvoice(str(voice.channel.id))
+    if row is None:
+        await _v6_error(interaction, "🎙️ Temp voice",
+                        "That is not a temp channel.")
+        return
+    if str(row["owner_id"]) == str(interaction.user.id):
+        await _v6_error(interaction, "🎙️ Temp voice",
+                        "You already own this channel.")
+        return
+    if any(str(m.id) == str(row["owner_id"])
+           for m in voice.channel.members):
+        await _v6_error(interaction, "🎙️ Temp voice",
+                        "The owner is still in the channel.")
+        return
+    phase3_store.set_tempvoice_owner(row["channel_id"],
+                                     str(interaction.user.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎙️ Claimed", f"{interaction.user.mention} now owns this channel.",
+        colour=GREEN, footer_extra="Temp voice"))
+
+
+bot.tree.add_command(tempvoice_group)
+
+invites_group = app_commands.Group(
+    name="invites", description="Invite tracker: who invited whom")
+
+
+@invites_group.command(name="view", description="A member's invite stats")
+@app_commands.describe(user="Member to check (default: you)")
+async def invites_view_cmd(interaction: discord.Interaction,
+                           user: discord.Member = None):
+    member = user or interaction.user
+    stats = phase3_store.get_invite_stats(str(interaction.guild_id),
+                                          str(member.id))
+    embed = _embed(f"✉️ {member}'s invites", footer_extra="Invites")
+    embed.add_field(name="✅ Invites", value=str(stats["invites"]),
+                    inline=True)
+    embed.add_field(name="🚪 Left", value=str(stats["left_count"]),
+                    inline=True)
+    embed.add_field(name="📊 Net", value=str(stats["net"]), inline=True)
+    if stats["invited_by"]:
+        embed.add_field(name="👤 Invited by",
+                        value=f"<@{stats['invited_by']}>", inline=True)
+    embed.set_footer(text="Tracking needs my Manage Server permission "
+                          "to read invite uses • Universal Bot")
+    await interaction.response.send_message(embed=embed)
+
+
+@invites_group.command(name="leaderboard", description="Top inviters")
+async def invites_leaderboard_cmd(interaction: discord.Interaction):
+    rows = phase3_store.invite_leaderboard(str(interaction.guild_id), 10)
+    if not rows or rows[0]["invites"] == 0:
+        await interaction.response.send_message(embed=_empty(
+            "✉️ Invite leaderboard",
+            "No invites tracked yet. Tracking starts when I can read "
+            "invite uses (Manage Server) and members join."),
+            ephemeral=True)
+        return
+    lines = [
+        f"{_rank(i + 1)} <@{r['user_id']}> — **{r['net']}** net "
+        f"({r['invites']} invited · {r['left_count']} left)"
+        for i, r in enumerate(rows)]
+    await interaction.response.send_message(embed=_embed(
+        "✉️ Invite leaderboard", "\n".join(lines), footer_extra="Invites"))
+
+
+@invites_group.command(name="reset",
+                       description="Reset invite counts (Manage Server)")
+@app_commands.describe(user="Member to reset (default: everyone)")
+async def invites_reset_cmd(interaction: discord.Interaction,
+                            user: discord.Member = None):
+    if not await _require_manage_server(interaction):
+        return
+    count = phase3_store.reset_invites(
+        str(interaction.guild_id), str(user.id) if user else None)
+    await interaction.response.send_message(embed=_embed(
+        "✉️ Invites reset",
+        f"Reset {user.mention if user else 'everyone'} "
+        f"({count} record(s) cleared).",
+        colour=GREEN, footer_extra="Invites"), ephemeral=True)
+
+
+bot.tree.add_command(invites_group)
+
+
+# ---------- Universal Bot v6 Phase 4: games/fun ----------
+# 1 top-level group (/game), 11 subcommands. Points, not coins.
+
+game_group = app_commands.Group(
+    name="game", description="Games: rps, slots, trivia, guess, hangman")
+
+
+@game_group.command(name="rps", description="Rock paper scissors vs the bot")
+@app_commands.describe(choice="Your throw")
+@app_commands.choices(choice=[
+    app_commands.Choice(name="🪨 Rock", value="rock"),
+    app_commands.Choice(name="📄 Paper", value="paper"),
+    app_commands.Choice(name="✂️ Scissors", value="scissors"),
+])
+async def game_rps_cmd(interaction: discord.Interaction,
+                       choice: app_commands.Choice[str]):
+    bot_choice = pick_rps()
+    result = rps_result(choice.value, bot_choice)
+    points = {"win": 30, "draw": 10, "lose": 0}[result]
+    phase4_store.record_result(
+        str(interaction.guild_id), str(interaction.user.id), "rps",
+        result, points, str(interaction.user))
+    headline = {"win": "🎉 You win!", "draw": "🤝 Draw!",
+                "lose": "😅 Bot wins!"}[result]
+    await interaction.response.send_message(embed=_embed(
+        f"✂️ Rock paper scissors — {headline}",
+        f"You: {RPS_EMOJI[choice.value]} **{choice.value}** · "
+        f"Bot: {RPS_EMOJI[bot_choice]} **{bot_choice}**\n"
+        f"+**{points}** game points.",
+        colour=GREEN if result == "win" else ORANGE, footer_extra="Games"))
+
+
+@game_group.command(name="slots", description="Spin the slots for game points")
+async def game_slots_cmd(interaction: discord.Interaction):
+    spin = slots_spin()
+    phase4_store.record_result(
+        str(interaction.guild_id), str(interaction.user.id), "slots",
+        "win" if spin["payout"] else "lose", spin["payout"],
+        str(interaction.user))
+    headline = {"triple": "🎰 JACKPOT — three of a kind!",
+                "pair": "🎰 A pair!",
+                "none": "🎰 No match"}[spin["kind"]]
+    await interaction.response.send_message(embed=_embed(
+        headline,
+        f"**{' | '.join(spin['reels'])}**\n"
+        + (f"You won **{spin['payout']}** game points!"
+           if spin["payout"] else "Better luck next spin."),
+        colour=GREEN if spin["payout"] else ORANGE, footer_extra="Games"))
+
+
+@game_group.command(name="trivia",
+                    description="Trivia question — first correct answer wins")
+async def game_trivia_cmd(interaction: discord.Interaction):
+    question = pick_trivia()
+    session = phase4_store.create_session(
+        str(interaction.guild_id), str(interaction.user.id), "trivia",
+        {"index": question["index"], "wrong_users": []},
+        channel_id=str(interaction.channel_id), ttl_seconds=600)
+    embed = _embed(
+        "🧠 Trivia",
+        f"**{question['question']}**\n\n"
+        + "\n".join(f"**{'ABCD'[i]}.** {opt}"
+                    for i, opt in enumerate(question["options"]))
+        + "\n\nFirst correct tap wins **50** points. One try each!",
+        footer_extra="Games")
+    view = _v6_view([
+        (f"{'ABCD'[i]}. {opt}"[:80], f"v6game:trivia:{session['id']}:{i}",
+         discord.ButtonStyle.primary, None)
+        for i, opt in enumerate(question["options"])])
+    await interaction.response.send_message(embed=embed, view=view)
+    message = await interaction.original_response()
+    phase4_store.update_session(session["id"], session["data"],
+                                message_id=str(message.id))
+
+
+async def _trivia_button(interaction, session_id, option_index):
+    session = phase4_store.get_session(session_id)
+    if session is None or session["done"] or \
+            str(session["guild_id"]) != str(interaction.guild_id):
+        await _v6_error(interaction, "🧠 Trivia",
+                        "That trivia round is over. Start `/game trivia`.")
+        return
+    data = session["data"]
+    wrong_users = data.get("wrong_users", [])
+    if str(interaction.user.id) in wrong_users:
+        await _v6_error(interaction, "🧠 Trivia",
+                        "You already used your one try this round.")
+        return
+    question = pick_trivia(data["index"])
+    if trivia_answer(data["index"], option_index):
+        phase4_store.update_session(session_id, data, done=True)
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "trivia",
+            "win", 50, str(interaction.user))
+        embed = _embed(
+            "🧠 Trivia — correct! 🎉",
+            f"**{question['question']}**\n"
+            f"Answer: **{'ABCD'[question['correct']]}. "
+            f"{question['options'][question['correct']]}**\n"
+            f"{interaction.user.mention} wins **50** game points!",
+            colour=GREEN, footer_extra="Games")
+        try:
+            await interaction.response.edit_message(embed=embed, view=None)
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                embed=embed, ephemeral=True)
+    else:
+        wrong_users.append(str(interaction.user.id))
+        data["wrong_users"] = wrong_users
+        phase4_store.update_session(session_id, data)
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "trivia",
+            "lose", 0, str(interaction.user))
+        await _v6_error(interaction, "🧠 Wrong answer",
+                        "Not that one — others can still try!")
+
+
+@game_group.command(name="guess_start",
+                    description="Start a guess-the-number game (1-100)")
+async def game_guess_start_cmd(interaction: discord.Interaction):
+    phase4_store.create_session(
+        str(interaction.guild_id), str(interaction.user.id), "guess",
+        new_guess_game(), channel_id=str(interaction.channel_id))
+    await interaction.response.send_message(embed=_embed(
+        "🔢 Guess the number",
+        "I picked a number **1-100**. Guess with `/game guess number:<n>`. "
+        "10 attempts — fewer guesses, more points!",
+        footer_extra="Games"), ephemeral=True)
+
+
+@game_group.command(name="guess", description="Guess the secret number")
+@app_commands.describe(number="Your guess (1-100)")
+async def game_guess_cmd(interaction: discord.Interaction, number: int):
+    session = phase4_store.active_session(
+        str(interaction.guild_id), str(interaction.user.id), "guess")
+    if session is None:
+        await _v6_error(interaction, "🔢 No game",
+                        "Start with `/game guess_start` first.")
+        return
+    try:
+        result = guess_number(session["data"], number)
+    except ValueError as e:
+        await _v6_error(interaction, "🔢 Guess", str(e))
+        return
+    game = result["game"]
+    phase4_store.update_session(session["id"], game, done=game["done"])
+    if result["result"] == "correct":
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "guess",
+            "win", result["points"], str(interaction.user))
+        text = (f"🎉 Correct! The number was **{game['secret']}** — "
+                f"{game['attempts']} attempt(s), "
+                f"+**{result['points']}** points.")
+        colour = GREEN
+    elif result["result"] == "out":
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "guess",
+            "lose", 0, str(interaction.user))
+        text = (f"😅 Out of attempts! The number was **{game['secret']}**. "
+                "Start again with `/game guess_start`.")
+        colour = RED
+    else:
+        hint = "higher ⬆️" if result["result"] == "low" else "lower ⬇️"
+        text = (f"**{number}** is too {result['result']} — go {hint}. "
+                f"Attempt {game['attempts']}/10.")
+        colour = ORANGE
+    await interaction.response.send_message(embed=_embed(
+        "🔢 Guess the number", text, colour=colour, footer_extra="Games"),
+        ephemeral=True)
+
+
+@game_group.command(name="hangman", description="Start a hangman game")
+async def game_hangman_cmd(interaction: discord.Interaction):
+    game = new_hangman()
+    phase4_store.create_session(
+        str(interaction.guild_id), str(interaction.user.id), "hangman",
+        game, channel_id=str(interaction.channel_id))
+    await interaction.response.send_message(embed=_embed(
+        "🪢 Hangman",
+        f"Word: **`{hangman_display(game)}`** ({len(game['word'])} letters)\n"
+        "Guess with `/game hangman_guess letter:<a-z>`. "
+        "6 wrong guesses allowed.",
+        footer_extra="Games"), ephemeral=True)
+
+
+@game_group.command(name="hangman_guess", description="Guess a hangman letter")
+@app_commands.describe(letter="A single letter")
+async def game_hangman_guess_cmd(interaction: discord.Interaction,
+                                 letter: str):
+    session = phase4_store.active_session(
+        str(interaction.guild_id), str(interaction.user.id), "hangman")
+    if session is None:
+        await _v6_error(interaction, "🪢 No game",
+                        "Start with `/game hangman` first.")
+        return
+    try:
+        result = hangman_guess(session["data"], letter)
+    except ValueError as e:
+        await _v6_error(interaction, "🪢 Hangman", str(e))
+        return
+    game = result["game"]
+    phase4_store.update_session(session["id"], game, done=game["done"])
+    lives = "❤️" * (6 - game["wrong"]) + "🖤" * game["wrong"]
+    guessed = ", ".join(game["guessed"]) or "—"
+    if result["result"] == "won":
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "hangman",
+            "win", result["points"], str(interaction.user))
+        text = (f"🎉 You got it: **{game['word']}**! "
+                f"+**{result['points']}** points.")
+        colour = GREEN
+    elif result["result"] == "lost":
+        phase4_store.record_result(
+            str(interaction.guild_id), str(interaction.user.id), "hangman",
+            "lose", 0, str(interaction.user))
+        text = f"😅 Out of lives! The word was **{game['word']}**."
+        colour = RED
+    else:
+        label = {"hit": "✅ Hit!", "miss": "❌ Miss.",
+                 "repeat": "↩️ Already guessed."}[result["result"]]
+        text = (f"{label}\nWord: **`{result['display']}`**\n"
+                f"Lives: {lives}\nGuessed: {guessed}")
+        colour = ORANGE
+    await interaction.response.send_message(embed=_embed(
+        "🪢 Hangman", text, colour=colour, footer_extra="Games"),
+        ephemeral=True)
+
+
+@game_group.command(name="stats", description="Your game stats and points")
+@app_commands.describe(user="Member to check (default: you)")
+async def game_stats_cmd(interaction: discord.Interaction,
+                         user: discord.Member = None):
+    member = user or interaction.user
+    rows = phase4_store.get_stats(str(interaction.guild_id), str(member.id))
+    total = phase4_store.total_points(str(interaction.guild_id),
+                                      str(member.id))
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "🎮 Game stats", f"{member.mention} has not played yet — "
+            "try `/game rps`."), ephemeral=True)
+        return
+    lines = [
+        f"**{r['game']}** — {r['played']} played · {r['wins']}W/"
+        f"{r['losses']}L/{r['draws']}D · **{r['points']}** pts"
+        for r in rows]
+    await interaction.response.send_message(embed=_embed(
+        f"🎮 {member}'s game stats",
+        "\n".join(lines) + f"\n\n🏆 Total: **{total}** game points",
+        footer_extra="Games"))
+
+
+@game_group.command(name="leaderboard", description="Top game points")
+async def game_leaderboard_cmd(interaction: discord.Interaction):
+    rows = phase4_store.leaderboard(str(interaction.guild_id), 10)
+    if not rows or rows[0]["points"] == 0:
+        await interaction.response.send_message(embed=_empty(
+            "🎮 Game leaderboard", "No points yet — play `/game trivia`."),
+            ephemeral=True)
+        return
+    lines = [
+        f"{_rank(i + 1)} <@{r['user_id']}> — **{r['points']}** pts "
+        f"({r['wins']} wins · {r['played']} played)"
+        for i, r in enumerate(rows)]
+    await interaction.response.send_message(embed=_embed(
+        "🎮 Game leaderboard", "\n".join(lines), footer_extra="Games"))
+
+
+@game_group.command(name="joke", description="A random joke")
+async def game_joke_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_embed(
+        "😂 Joke", pick_joke(), colour=ORANGE, footer_extra="Fun"))
+
+
+@game_group.command(name="fact", description="A random fun fact")
+async def game_fact_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_embed(
+        "💡 Fun fact", pick_fact(), footer_extra="Fun"))
+
+
+bot.tree.add_command(game_group)
+
+
+# ---------- Universal Bot v6 Phase 5: tools/automod/rewards ----------
+# 3 top-level groups (/tools /automod /rewards), 18 subcommands.
+
+tools_group = app_commands.Group(
+    name="tools", description="Utility: calculator, timestamp, colour, todos")
+
+
+@tools_group.command(name="calc", description="Safe calculator (+ - * / % parentheses)")
+@app_commands.describe(expression="e.g. (12 + 8) * 3 / 2")
+async def tools_calc_cmd(interaction: discord.Interaction, expression: str):
+    try:
+        result = calculate(expression)
+    except ValueError as e:
+        await _v6_error(interaction, "🧮 Calculator", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🧮 Calculator", f"`{expression[:200]}` = **{result}**",
+        footer_extra="Tools"))
+
+
+@tools_group.command(name="timestamp",
+                     description="Discord timestamp formats for a date/time")
+@app_commands.describe(value="Unix timestamp or ISO date (UTC), e.g. 2026-12-25T18:00:00Z")
+async def tools_timestamp_cmd(interaction: discord.Interaction, value: str):
+    try:
+        formats = discord_timestamp_formats(parse_timestamp(value))
+    except ValueError as e:
+        await _v6_error(interaction, "🕐 Timestamp", str(e))
+        return
+    lines = [
+        f"Relative {formats['relative']} — `{formats['relative']}`",
+        f"Short {formats['short']} — `{formats['short']}`",
+        f"Long {formats['long']} — `{formats['long']}`",
+        f"Date {formats['date']} — `{formats['date']}`",
+        f"Time {formats['time']} — `{formats['time']}`",
+        f"Epoch: `{formats['epoch']}`",
+    ]
+    await interaction.response.send_message(embed=_embed(
+        "🕐 Discord timestamp", "\n".join(lines), footer_extra="Tools"))
+
+
+@tools_group.command(name="color", description="Colour info for a hex code")
+@app_commands.describe(color="Hex colour like #5865F2")
+async def tools_color_cmd(interaction: discord.Interaction, color: str):
+    try:
+        info = color_info(color)
+    except ValueError as e:
+        await _v6_error(interaction, "🎨 Colour", str(e))
+        return
+    embed = _embed(
+        f"🎨 {info['hex']}",
+        f"RGB: **{info['rgb']}**\nInteger: **{info['int']}**\n"
+        f"Luminance: **{info['luminance']}** · readable text on it: "
+        f"**{info['text_on_it']}**",
+        colour=info["int"], footer_extra="Tools")
+    await interaction.response.send_message(embed=embed)
+
+
+@tools_group.command(name="choose", description="Pick one option at random")
+@app_commands.describe(options="Comma-separated options, e.g. pizza, burger, sushi")
+async def tools_choose_cmd(interaction: discord.Interaction, options: str):
+    try:
+        picked = choose_option(options.split(","))
+    except ValueError as e:
+        await _v6_error(interaction, "🎯 Choose", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🎯 I choose…", f"**{picked}**", colour=GREEN, footer_extra="Tools"))
+
+
+@tools_group.command(name="todo_add", description="Add a personal todo")
+@app_commands.describe(text="What needs doing?")
+async def tools_todo_add_cmd(interaction: discord.Interaction, text: str):
+    try:
+        todo = phase5_store.add_todo(
+            str(interaction.guild_id), str(interaction.user.id), text)
+    except ValueError as e:
+        await _v6_error(interaction, "📝 Todo", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "📝 Todo added", f"**#{todo['id']}** {todo['text']}",
+        colour=GREEN, footer_extra="Tools"), ephemeral=True)
+
+
+@tools_group.command(name="todo_list", description="Your open todos")
+async def tools_todo_list_cmd(interaction: discord.Interaction):
+    rows = phase5_store.list_todos(str(interaction.guild_id),
+                                   str(interaction.user.id))
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "📝 Todos", "Nothing open. Add one with `/tools todo_add`."),
+            ephemeral=True)
+        return
+    lines = [f"⬜ **#{r['id']}** {r['text']}" for r in rows]
+    await interaction.response.send_message(embed=_embed(
+        "📝 Your todos", "\n".join(lines)[:4000]
+        + "\n\nFinish with `/tools todo_done todo_id:<id>`.",
+        footer_extra="Tools"), ephemeral=True)
+
+
+@tools_group.command(name="todo_done", description="Mark a todo done")
+@app_commands.describe(todo_id="Todo ID from /tools todo_list")
+async def tools_todo_done_cmd(interaction: discord.Interaction,
+                              todo_id: int):
+    try:
+        phase5_store.complete_todo(
+            str(interaction.guild_id), str(interaction.user.id), todo_id)
+    except ValueError as e:
+        await _v6_error(interaction, "📝 Todo", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "✅ Todo done", f"Todo #{todo_id} complete. Nice work!",
+        colour=GREEN, footer_extra="Tools"), ephemeral=True)
+
+
+@tools_group.command(name="todo_remove", description="Delete a todo")
+@app_commands.describe(todo_id="Todo ID from /tools todo_list")
+async def tools_todo_remove_cmd(interaction: discord.Interaction,
+                                todo_id: int):
+    try:
+        phase5_store.remove_todo(
+            str(interaction.guild_id), str(interaction.user.id), todo_id)
+    except ValueError as e:
+        await _v6_error(interaction, "📝 Todo", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🗑️ Todo removed", f"Todo #{todo_id} deleted.",
+        colour=GREEN, footer_extra="Tools"), ephemeral=True)
+
+
+bot.tree.add_command(tools_group)
+
+automod_group = app_commands.Group(
+    name="automod", description="AutoMod configuration for this server")
+
+
+def _automod_config_embed(guild_id):
+    cfg = phase5_store.get_automod_config(str(guild_id))
+    words = cfg["blocked_words"]
+    embed = _embed("🤖 AutoMod config", footer_extra="AutoMod")
+    embed.add_field(name="⚙️ Enabled",
+                    value="**yes**" if cfg["enabled"] else "**no**",
+                    inline=True)
+    embed.add_field(name="🔁 Spam",
+                    value=f">{cfg['spam_limit']} msgs / "
+                          f"{cfg['spam_window_seconds']}s", inline=True)
+    embed.add_field(name="📣 Mentions",
+                    value=f"max {cfg['mention_limit']}", inline=True)
+    embed.add_field(name="🔠 Caps",
+                    value=f">{cfg['caps_percent']}% caps, "
+                          f"{cfg['caps_min_length']}+ chars", inline=True)
+    embed.add_field(name="🔗 Invite links",
+                    value="blocked" if cfg["block_invites"] else "allowed",
+                    inline=True)
+    embed.add_field(name="🛡️ Exempt role",
+                    value=f"<@&{cfg['exempt_role_id']}>"
+                    if cfg["exempt_role_id"] else "none (mods exempt)",
+                    inline=True)
+    embed.add_field(
+        name=f"🚫 Blocked words ({len(words)})",
+        value=(", ".join(f"`{w}`" for w in words[:30])[:1000]
+               if words else "none — `/automod word_add`"),
+        inline=False)
+    if not cfg["configured"]:
+        embed.add_field(
+            name="ℹ️ Defaults",
+            value="Using .env/default settings until a mod runs "
+                  "`/automod set`.", inline=False)
+    return embed
+
+
+@automod_group.command(name="config", description="Show AutoMod settings")
+async def automod_config_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=_automod_config_embed(interaction.guild_id), ephemeral=True)
+
+
+@automod_group.command(name="set",
+                       description="Change AutoMod settings (Manage Server)")
+@app_commands.describe(enabled="Turn AutoMod on/off",
+                       spam_limit="Messages allowed in the spam window (2-50)",
+                       spam_window="Spam window seconds (1-60)",
+                       mention_limit="Max mentions per message (1-50)",
+                       caps_percent="Caps % that triggers (10-100)",
+                       block_invites="Block Discord invite links")
+async def automod_set_cmd(interaction: discord.Interaction,
+                          enabled: bool = None, spam_limit: int = None,
+                          spam_window: int = None,
+                          mention_limit: int = None,
+                          caps_percent: int = None,
+                          block_invites: bool = None):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        phase5_store.set_automod_config(
+            str(interaction.guild_id), enabled=enabled,
+            spam_limit=spam_limit, spam_window_seconds=spam_window,
+            mention_limit=mention_limit, caps_percent=caps_percent,
+            block_invites=block_invites)
+    except ValueError as e:
+        await _v6_error(interaction, "🤖 AutoMod", str(e))
+        return
+    await interaction.response.send_message(
+        embed=_automod_config_embed(interaction.guild_id), ephemeral=True)
+
+
+@automod_group.command(name="word_add",
+                       description="Block a word (Manage Server)")
+@app_commands.describe(word="Word/phrase to block (case-insensitive)")
+async def automod_word_add_cmd(interaction: discord.Interaction, word: str):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        cfg = phase5_store.add_blocked_word(str(interaction.guild_id), word)
+    except ValueError as e:
+        await _v6_error(interaction, "🤖 AutoMod", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🚫 Word blocked",
+        f"`{word.strip().lower()}` blocked "
+        f"({len(cfg['blocked_words'])} word(s) total). Messages containing "
+        "it are deleted and warned.",
+        colour=GREEN, footer_extra="AutoMod"), ephemeral=True)
+
+
+@automod_group.command(name="word_remove",
+                       description="Unblock a word (Manage Server)")
+@app_commands.describe(word="Word to unblock")
+async def automod_word_remove_cmd(interaction: discord.Interaction,
+                                  word: str):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        cfg = phase5_store.remove_blocked_word(
+            str(interaction.guild_id), word)
+    except ValueError as e:
+        await _v6_error(interaction, "🤖 AutoMod", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "✅ Word unblocked",
+        f"`{word.strip().lower()}` removed "
+        f"({len(cfg['blocked_words'])} word(s) left).",
+        colour=GREEN, footer_extra="AutoMod"), ephemeral=True)
+
+
+@automod_group.command(name="word_list", description="List blocked words")
+async def automod_word_list_cmd(interaction: discord.Interaction):
+    cfg = phase5_store.get_automod_config(str(interaction.guild_id))
+    words = cfg["blocked_words"]
+    await interaction.response.send_message(embed=_embed(
+        f"🚫 Blocked words ({len(words)})",
+        ", ".join(f"`{w}`" for w in words)[:4000] if words else
+        "No blocked words. A mod adds them with `/automod word_add`.",
+        footer_extra="AutoMod"), ephemeral=True)
+
+
+@automod_group.command(name="exempt_role",
+                       description="Role exempt from AutoMod (Manage Server)")
+@app_commands.describe(role="Exempt role (omit to clear)")
+async def automod_exempt_cmd(interaction: discord.Interaction,
+                             role: discord.Role = None):
+    if not await _require_manage_server(interaction):
+        return
+    phase5_store.set_automod_config(
+        str(interaction.guild_id),
+        exempt_role_id=str(role.id) if role else "")
+    await interaction.response.send_message(embed=_embed(
+        "🛡️ AutoMod exemption",
+        f"{role.mention} is now exempt from AutoMod." if role else
+        "Exempt role cleared (mods/admins are still exempt).",
+        colour=GREEN, footer_extra="AutoMod"), ephemeral=True)
+
+
+bot.tree.add_command(automod_group)
+
+rewards_group = app_commands.Group(
+    name="rewards", description="Level-up role rewards")
+
+
+@rewards_group.command(name="add",
+                       description="Set role reward for a level (Manage Server)")
+@app_commands.describe(level="Level that earns the role",
+                       role="Role granted on reaching the level")
+async def rewards_add_cmd(interaction: discord.Interaction, level: int,
+                          role: discord.Role):
+    if not await _require_manage_server(interaction):
+        return
+    me = interaction.guild.me
+    ok, reason = can_assign_role(
+        role.position, me.top_role.position if me else None,
+        is_everyone=(role.id == interaction.guild.id),
+        is_managed=role.managed)
+    if not ok:
+        await _v6_error(interaction, "⭐ Level rewards", reason)
+        return
+    try:
+        phase5_store.set_level_reward(
+            str(interaction.guild_id), level, str(role.id))
+    except ValueError as e:
+        await _v6_error(interaction, "⭐ Level rewards", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Level reward set",
+        f"Reaching **level {level}** grants {role.mention}. "
+        "Members already past it can claim with `/rewards check`.",
+        colour=GREEN, footer_extra="Level rewards"), ephemeral=True)
+
+
+@rewards_group.command(name="remove",
+                       description="Remove a level reward (Manage Server)")
+@app_commands.describe(level="Level to remove the reward from")
+async def rewards_remove_cmd(interaction: discord.Interaction, level: int):
+    if not await _require_manage_server(interaction):
+        return
+    try:
+        phase5_store.remove_level_reward(str(interaction.guild_id), level)
+    except ValueError as e:
+        await _v6_error(interaction, "⭐ Level rewards", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Level reward removed",
+        f"Level {level} no longer grants a role. Members keep roles "
+        "they already earned.", colour=GREEN,
+        footer_extra="Level rewards"), ephemeral=True)
+
+
+@rewards_group.command(name="list", description="List level role rewards")
+async def rewards_list_cmd(interaction: discord.Interaction):
+    rows = phase5_store.list_level_rewards(str(interaction.guild_id))
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "⭐ Level rewards",
+            "No rewards yet. A mod sets them with `/rewards add`."),
+            ephemeral=True)
+        return
+    lines = [f"**Level {r['level']}** → <@&{r['role_id']}>" for r in rows]
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Level rewards", "\n".join(lines), footer_extra="Level rewards"))
+
+
+@rewards_group.command(name="check",
+                       description="Claim any level rewards you have earned")
+async def rewards_check_cmd(interaction: discord.Interaction):
+    rank = universal_store.get_rank(str(interaction.guild_id),
+                                    str(interaction.user.id))
+    granted = await _grant_level_rewards(
+        interaction.guild, interaction.user, rank["level"])
+    if granted:
+        text = ("Granted: " + ", ".join(r.mention for r in granted)
+                + f" (you are level **{rank['level']}**).")
+    else:
+        text = (f"You are level **{rank['level']}** and already hold every "
+                "reward up to your level (or none are set).")
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Level rewards", text, colour=GREEN,
+        footer_extra="Level rewards"), ephemeral=True)
+
+
+bot.tree.add_command(rewards_group)
+
+
+async def _grant_level_rewards(guild, member, level):
+    """Grant every reward role at/below level the member lacks.
+    Returns granted roles. Hierarchy/permission failures are skipped."""
+    granted = []
+    me = guild.me
+    if me is None or not me.guild_permissions.manage_roles:
+        return granted
+    for row in phase5_store.rewards_up_to(str(guild.id), level):
+        role = guild.get_role(int(row["role_id"])) \
+            if str(row["role_id"]).isdigit() else None
+        if role is None or role in member.roles:
+            continue
+        ok, _reason = can_assign_role(
+            role.position, me.top_role.position,
+            is_everyone=(role.id == guild.id), is_managed=role.managed)
+        if not ok:
+            continue
+        try:
+            await member.add_roles(
+                role, reason=f"Level {row['level']} reward")
+            granted.append(role)
+        except discord.HTTPException:
+            pass
+    return granted
+
+
+# ---------- Universal Bot v6 Phase 6: dashboard/setup/help ----------
+# 2 top-level groups (/dashboard /setup), 5 subcommands + searchable /help.
+
+def _setup_state(guild):
+    settings = _guild_settings(guild)
+    ticket_cfg = _ticket_cfg(guild.id)
+    return {
+        "welcome": _welcome_channel(guild, settings) is not None,
+        "suggestions": _suggestions_channel(guild, settings) is not None,
+        "mod_log": _mod_log_channel(guild) is not None,
+        "tickets": bool(ticket_cfg.get("category_id")
+                        or ticket_cfg.get("support_role_id")),
+        "starboard": bool(phase3_store.get_starboard_config(
+            str(guild.id)).get("channel_id")),
+        "birthdays": bool(phase3_store.get_birthday_config(
+            str(guild.id)).get("channel_id")),
+        "tempvoice": bool(phase3_store.get_tempvoice_config(
+            str(guild.id)).get("hub_channel_id")),
+        "automod": phase5_store.get_automod_config(
+            str(guild.id))["configured"],
+        "rewards": bool(phase5_store.list_level_rewards(str(guild.id))),
+        "shop": bool(phase2_store.list_shop_items(str(guild.id), 1)),
+        "role_panels": bool(phase1_store.list_role_panels(
+            str(guild.id), 1)),
+        "autorole": bool(settings.get("autorole_id")),
+    }
+
+
+dashboard_group = app_commands.Group(
+    name="dashboard", description="Server dashboard summary and export")
+
+
+@dashboard_group.command(name="summary",
+                         description="v6 feature counts + setup progress")
+async def dashboard_summary_cmd(interaction: discord.Interaction):
+    counts = guild_counts(config.DB_PATH, str(interaction.guild_id))
+    setup = evaluate_setup(_setup_state(interaction.guild))
+    embed = _embed(
+        "📊 Dashboard summary",
+        f"Setup: `{_pct_bar(setup['pct'], width=20)}` "
+        f"**{setup['pct']}%** ({setup['done']}/{setup['total']}) — "
+        "`/setup check` for details.",
+        footer_extra="Dashboard")
+    fields = [
+        ("🎫 Open tickets", counts["tickets_open"]),
+        ("🎉 Active giveaways", counts["giveaways_active"]),
+        ("🎭 Role panels", counts["role_panels"]),
+        ("🪙 Coins in circulation", f"{counts['coins_in_circulation']:,}"),
+        ("🛒 Shop items", counts["shop_items"]),
+        ("⭐ Starboard posts", counts["starboard_posts"]),
+        ("🎂 Birthdays saved", counts["birthdays_saved"]),
+        ("🎙️ Temp voice active", counts["tempvoice_active"]),
+        ("✉️ Invites tracked", counts["invites_tracked"]),
+        ("🎮 Game points", f"{counts['game_points_total']:,}"),
+        ("⭐ Level rewards", counts["level_rewards"]),
+        ("📝 Open todos", counts["todos_open"]),
+    ]
+    for name, value in fields:
+        embed.add_field(name=name, value=f"**{value}**", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@dashboard_group.command(name="export",
+                         description="Download upgraded dashboard JSON (mod only)")
+@app_commands.describe(days="Activity period in days (7, 14, 30 or 90)")
+async def dashboard_export_v6_cmd(interaction: discord.Interaction,
+                                  days: int = 30):
+    if not await _require_mod(interaction):
+        return
+    days = _days(days)
+    base = store.get_dashboard_bundle(
+        str(interaction.guild_id), days,
+        interaction.guild.member_count if interaction.guild else None)
+    bundle = build_dashboard_bundle(
+        base, str(interaction.guild_id),
+        guild_counts(config.DB_PATH, str(interaction.guild_id)),
+        evaluate_setup(_setup_state(interaction.guild)),
+        version=BOT_VERSION)
+    file = discord.File(
+        io.BytesIO(json.dumps(bundle, indent=2).encode("utf-8")),
+        filename=f"dashboard-bundle-v6-{days}d.json")
+    await interaction.response.send_message(
+        embed=_embed(
+            "⬇️ Dashboard export (v6)",
+            "JSON bundle attached: activity analytics plus a "
+            "`universal_bot` section with v6 counts, setup progress "
+            "and command totals.", days=days, colour=GREEN,
+            footer_extra="Dashboard"),
+        file=file, ephemeral=True)
+
+
+bot.tree.add_command(dashboard_group)
+
+setup_group = app_commands.Group(
+    name="setup", description="Setup wizard: check, apply, guides")
+
+
+@setup_group.command(name="check", description="Setup checklist for this server")
+async def setup_check_cmd(interaction: discord.Interaction):
+    setup = evaluate_setup(_setup_state(interaction.guild))
+    lines = [
+        f"{'✅' if item['done'] else '⬜'} **{item['label']}**"
+        + ("" if item["done"] else f" — {item['fix']}")
+        for item in setup["items"]]
+    embed = _embed(
+        "🧭 Setup checklist",
+        f"`{_pct_bar(setup['pct'], width=20)}` **{setup['pct']}%** "
+        f"({setup['done']}/{setup['total']})\n\n" + "\n".join(lines),
+        colour=GREEN if setup["pct"] == 100 else ORANGE,
+        footer_extra="Setup wizard")
+    if setup["next"]:
+        embed.add_field(
+            name="👉 Next steps",
+            value="\n".join(f"• {i['label']}: {i['fix']}"
+                            for i in setup["next"]),
+            inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@setup_group.command(
+    name="apply",
+    description="Create standard channels safely (Manage Server)")
+@app_commands.describe(
+    confirm="Must be True — creates missing welcome/suggestions/"
+            "mod-log/starboard/birthdays channels + ticket category "
+            "+ temp-voice hub; existing channels are kept")
+async def setup_apply_cmd(interaction: discord.Interaction,
+                          confirm: bool = False):
+    if not await _require_manage_server(interaction):
+        return
+    if not confirm:
+        await _v6_error(
+            interaction, "🧭 Setup apply",
+            "Nothing created. Re-run with `confirm:True` to create any "
+            "missing standard channels (existing ones are kept and "
+            "nothing is deleted).")
+        return
+    guild = interaction.guild
+    me = guild.me
+    if me is None or not me.guild_permissions.manage_channels:
+        await _v6_error(interaction, "🧭 Setup apply",
+                        "I need **Manage Channels** to create channels.")
+        return
+    await interaction.response.defer(ephemeral=True)
+    created, kept = [], []
+
+    async def ensure_text(name):
+        existing = discord.utils.get(guild.text_channels, name=name)
+        if existing is not None:
+            kept.append(f"#{name}")
+            return existing
+        channel = await guild.create_text_channel(
+            name, reason="Universal Bot setup wizard")
+        created.append(f"#{name}")
+        return channel
+
+    try:
+        welcome = await ensure_text(config.WELCOME_CHANNEL_NAME)
+        suggestions = await ensure_text(config.SUGGESTIONS_CHANNEL_NAME)
+        await ensure_text(config.MOD_LOG_CHANNEL_NAME)
+        starboard = await ensure_text("starboard")
+        birthdays = await ensure_text("birthdays")
+        category = discord.utils.get(guild.categories, name="Tickets")
+        if category is None:
+            category = await guild.create_category(
+                "Tickets", reason="Universal Bot setup wizard")
+            created.append("📁 Tickets category")
+        else:
+            kept.append("📁 Tickets category")
+        hub = discord.utils.get(guild.voice_channels,
+                                name="join-to-create")
+        if hub is None:
+            hub = await guild.create_voice_channel(
+                "join-to-create", reason="Universal Bot setup wizard")
+            created.append("🎙️ #join-to-create")
+        else:
+            kept.append("🎙️ #join-to-create")
+    except discord.HTTPException as e:
+        await interaction.followup.send(embed=_empty(
+            "🧭 Setup apply stopped",
+            f"Discord refused a channel ({e}). Created so far: "
+            + (", ".join(created) or "nothing")), ephemeral=True)
+        return
+    # Wire the configs to the channels (only fills unset values).
+    settings = _guild_settings(guild)
+    if not settings.get("welcome_channel_id"):
+        settings_store.set_setting(str(guild.id), "welcome_channel_id",
+                                   str(welcome.id))
+    if not settings.get("suggestions_channel_id"):
+        settings_store.set_setting(str(guild.id), "suggestions_channel_id",
+                                   str(suggestions.id))
+    if not phase3_store.get_starboard_config(str(guild.id))["channel_id"]:
+        phase3_store.set_starboard_config(str(guild.id),
+                                          channel_id=str(starboard.id))
+    if not phase3_store.get_birthday_config(str(guild.id))["channel_id"]:
+        phase3_store.set_birthday_config(str(guild.id),
+                                         channel_id=str(birthdays.id))
+    ticket_cfg = phase1_store.get_ticket_config(str(guild.id))
+    if not ticket_cfg.get("category_id"):
+        phase1_store.set_ticket_config(str(guild.id),
+                                       category_id=str(category.id))
+    temp_cfg = phase3_store.get_tempvoice_config(str(guild.id))
+    if not temp_cfg.get("hub_channel_id"):
+        phase3_store.set_tempvoice_config(str(guild.id),
+                                          hub_channel_id=str(hub.id))
+    setup = evaluate_setup(_setup_state(guild))
+    await interaction.followup.send(embed=_embed(
+        "🧭 Setup applied",
+        f"Created: {', '.join(created) if created else 'nothing new'}\n"
+        f"Kept existing: {', '.join(kept) if kept else '—'}\n"
+        f"Setup is now **{setup['pct']}%** — run `/setup check` for "
+        "what is left (support role, rewards, shop, panels…).",
+        colour=GREEN, footer_extra="Setup wizard"), ephemeral=True)
+
+
+@setup_group.command(name="guide", description="Step-by-step setup guides")
+@app_commands.describe(topic="Guide topic")
+@app_commands.choices(topic=[
+    app_commands.Choice(name="🚀 Getting started", value="start"),
+    app_commands.Choice(name="🎫 Tickets", value="tickets"),
+    app_commands.Choice(name="🎉 Giveaways", value="giveaways"),
+    app_commands.Choice(name="🪙 Economy + shop", value="economy"),
+    app_commands.Choice(name="🎭 Role panels", value="roles"),
+    app_commands.Choice(name="🛡️ Safety", value="safety"),
+])
+async def setup_guide_cmd(interaction: discord.Interaction,
+                          topic: app_commands.Choice[str] = None):
+    try:
+        text = setup_guide(topic.value if topic else "start")
+    except ValueError as e:
+        await _v6_error(interaction, "🧭 Setup guide", str(e))
+        return
+    await interaction.response.send_message(embed=_embed(
+        "🧭 Setup guide", text, footer_extra="Setup wizard"),
+        ephemeral=True)
+
+
+bot.tree.add_command(setup_group)
 
 
 
