@@ -1,0 +1,77 @@
+/** Offline tests for v6_phase5.js. Run: node test_v6_phase5.js */
+const fs = require('node:fs'); const os = require('node:os');
+const path = require('node:path'); const assert = require('node:assert/strict');
+const { V6Phase5Store, calculate, chooseOption, colorInfo,
+  discordTimestampFormats, parseTimestamp } = require('./v6_phase5');
+const DB = path.join(os.tmpdir(), 'test_v6_phase5_js.db');
+if (fs.existsSync(DB)) fs.unlinkSync(DB);
+const s = new V6Phase5Store(DB); const G = '123'; let checks = 0;
+const ok = (c) => { checks++; assert.ok(c); };
+const eq = (a, b) => { checks++; assert.deepEqual(a, b); };
+const throws = (fn) => { checks++; assert.throws(fn); };
+
+eq(calculate('2+3*4'), 14);
+eq(calculate('(2+3)*4'), 20);
+eq(calculate('10 % 3'), 1);
+eq(calculate('-5 + 2.5'), -2.5);
+eq(calculate('100 / 4'), 25);
+eq(calculate('2 * (3 + 4) - 5'), 9);
+throws(() => calculate('1/0'));
+throws(() => calculate('2 +'));
+throws(() => calculate("__import__('os')"));
+throws(() => calculate('(2+3'));
+throws(() => calculate('2 3'));
+eq(parseTimestamp('1798156800'), 1798156800);
+eq(parseTimestamp('1798156800000'), 1798156800);
+eq(parseTimestamp('2026-12-25'), 1798156800);
+throws(() => parseTimestamp('next friday'));
+const fmt = discordTimestampFormats(1798156800);
+ok(fmt.relative === '<t:1798156800:R>' && fmt.long === '<t:1798156800:F>');
+const info = colorInfo('#5865F2');
+ok(info.r === 88 && info.g === 101 && info.b === 242);
+eq(info.text_on_it, '#FFFFFF');
+eq(colorInfo('#FFFFFF').text_on_it, '#000000');
+throws(() => colorInfo('blurple'));
+eq(chooseOption(['a', 'b', 'c'], 1), 'b');
+throws(() => chooseOption(['only']));
+
+let cfg = s.getAutomodConfig(G);
+ok(cfg.configured === false && cfg.spam_limit === 5);
+cfg = s.setAutomodConfig(G, { spam_limit: 3, mention_limit: 4, block_invites: false, exempt_role_id: '777' });
+ok(cfg.configured === true && cfg.spam_limit === 3);
+ok(cfg.block_invites === 0 && cfg.exempt_role_id === '777');
+throws(() => s.setAutomodConfig(G, { spam_limit: 1 }));
+throws(() => s.setAutomodConfig(G, { caps_percent: 101 }));
+cfg = s.addBlockedWord(G, 'BadWord');
+eq(cfg.blocked_words, ['badword']);
+throws(() => s.addBlockedWord(G, 'badword'));
+const check = s.automodCheckConfig(G);
+ok(check.spamLimit === 3 && check.blockedWords[0] === 'badword');
+ok(check.capsRatio === 0.7 && check.blockInvites === false);
+cfg = s.removeBlockedWord(G, 'badword');
+eq(cfg.blocked_words, []);
+throws(() => s.removeBlockedWord(G, 'badword'));
+
+s.setLevelReward(G, 5, '501');
+s.setLevelReward(G, 10, '502');
+s.setLevelReward(G, 5, '503');
+eq(s.listLevelRewards(G).map((r) => [r.level, r.role_id]), [[5, '503'], [10, '502']]);
+eq(s.rewardsUpTo(G, 7).map((r) => r.level), [5]);
+eq(s.rewardsUpTo(G, 10).map((r) => r.level), [5, 10]);
+eq(s.rewardsUpTo(G, 1), []);
+throws(() => s.setLevelReward(G, 0, '1'));
+ok(s.removeLevelReward(G, 10) === true);
+throws(() => s.removeLevelReward(G, 10));
+
+const t1 = s.addTodo(G, '42', 'Finish bot');
+const t2 = s.addTodo(G, '42', 'Upload v6');
+ok(t1.id !== t2.id);
+eq(s.listTodos(G, '42').map((t) => t.text), ['Finish bot', 'Upload v6']);
+ok(s.completeTodo(G, '42', t1.id) === true);
+eq(s.listTodos(G, '42').map((t) => t.text), ['Upload v6']);
+eq(s.listTodos(G, '42', true).length, 2);
+throws(() => s.completeTodo(G, '42', t1.id));
+throws(() => s.completeTodo(G, '55', t2.id));
+ok(s.removeTodo(G, '42', t2.id) === true);
+throws(() => s.addTodo(G, '42', ''));
+console.log(`ALL TESTS PASS (${checks} checks: calc, timestamp, colour, automod, rewards, todos)`);

@@ -60,4 +60,16 @@ module.exports = {
   SUGGESTIONS_CHANNEL_NAME: process.env.SUGGESTIONS_CHANNEL_NAME || 'suggestions',
   LEVELING_ENABLED: boolEnv('LEVELING_ENABLED', true),
   XP_COOLDOWN_SECONDS: intEnv('XP_COOLDOWN_SECONDS', 60),
+
+  // Universal Bot v6 Phase 1: tickets/giveaways/roles.
+  // Per-guild /ticket setup overrides these .env defaults.
+  TICKET_CATEGORY_ID: (process.env.TICKET_CATEGORY_ID || '').trim() || null,
+  TICKET_SUPPORT_ROLE_ID: (process.env.TICKET_SUPPORT_ROLE_ID || '').trim() || null,
+  TICKET_LOG_CHANNEL_ID: (process.env.TICKET_LOG_CHANNEL_ID || '').trim() || null,
+  TICKET_MAX_OPEN_PER_USER: intEnv('TICKET_MAX_OPEN_PER_USER', 3),
+
+  // Universal Bot v6 Phase 2: economy/shop/profile
+  ECONOMY_CURRENCY_NAME: process.env.ECONOMY_CURRENCY_NAME || 'Coins',
+  ECONOMY_DAILY_AMOUNT: intEnv('ECONOMY_DAILY_AMOUNT', 250),
+  ECONOMY_WORK_COOLDOWN_SECONDS: intEnv('ECONOMY_WORK_COOLDOWN_SECONDS', 3600),
 };
