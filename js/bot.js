@@ -1,6 +1,7 @@
 /**
- * Discord Server Activity Analyzer Bot - JS version (discord.js v14), v4 moderation + anti-nuke
- * Mirrors bot.py exactly: same 40 slash commands, same tracking, same SQLite data.
+ * Universal Bot - JS version (discord.js v14), v5 welcome/goodbye + leveling + community
+ * One bot for any server. Mirrors bot.py exactly: same 62 slash commands,
+ * same tracking, same SQLite data. (Repo name is unchanged.)
  *
  * UI v3: every reply is a designed embed (shared author / footer /
  * timestamp / colour system, progress bars, medal badges, sparklines).
@@ -13,21 +14,34 @@
  * /activity_scan (mod), /activity_report (mod), /activity_export (mod),
  * /health, /trend, /streaks, /engagement, /voice_top, /reactions_top,
  * /dead_channels, /inactive (mod), /retention, /segments,
- * /dashboard_export (mod), plus moderation (/warn /warnings
+ * /dashboard_export (mod), moderation (/warn /warnings
  * /clear_warnings /kick /ban /unban /timeout /untimeout /purge
- * /slowmode /lock /unlock /modlog + AutoMod) and anti-nuke
+ * /slowmode /lock /unlock /modlog + AutoMod), anti-nuke
  * (/antinuke_status /antinuke_whitelist_add /antinuke_whitelist_remove
- * /antinuke_whitelist /lockdown /unlockdown /antinuke_test).
- * Anti-nuke defaults to ALERT ONLY — nobody is auto-banned.
+ * /antinuke_whitelist /lockdown /unlockdown /antinuke_test;
+ * alert-only by default), welcome/goodbye (/set_welcome /set_goodbye
+ * /welcome_test /goodbye_test /autorole /welcome_config /set_levelup),
+ * leveling (/rank /levels_top), utility (/ping /serverinfo /userinfo
+ * /avatar /botinfo), community (/poll /suggest /set_suggestions /afk
+ * /remind) and fun (/eightball /coinflip /roll).
  *
  * Setup: see README.md in this folder. Needs Message Content + Server
- * Members + Voice States intents, and a token in .env. Never share it.
+ * Members + Voice States intents, and a token in .env. Welcome/goodbye
+ * need Server Members; autorole needs Manage Roles above the role.
+ * Never share the token.
  */
-const { ActionRowBuilder, AttachmentBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, GatewayIntentBits, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } = require('discord.js');
+const { ActionRowBuilder, AttachmentBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelType, Client, EmbedBuilder, GatewayIntentBits, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } = require('discord.js');
 const config = require('./config');
 const { ActivityStore } = require('./activity');
 const { ModerationStore, checkMessage, escalationFor } = require('./moderation');
 const { AntiNukeStore, DEFAULT_THRESHOLDS } = require('./antinuke');
+const {
+  GuildSettingsStore, buildGoodbyeEmbedData, buildWelcomeEmbedData,
+  formatDuration, isValidColor, parseColor,
+} = require('./welcome');
+const {
+  UniversalStore, coinflip, createPoll, eightball, pollResults, rollDice, votePoll,
+} = require('./universal');
 
 const TOKEN = config.DISCORD_TOKEN;
 const GUILD_ID = config.GUILD_ID;
@@ -39,12 +53,17 @@ const BLURPLE = 0x5865f2;
 const GREEN = 0x57f287;
 const ORANGE = 0xfee75c;
 const RED = 0xed4245;
-const AUTHOR = 'Activity Analyzer';
-const FOOTER_TAG = 'Tracked live in your server';
+const AUTHOR = 'Universal Bot';
+const FOOTER_TAG = 'Universal Bot • Tracked live in your server';
 
 const store = new ActivityStore(config.DB_PATH);
 const modStore = new ModerationStore(config.DB_PATH);
 const nukeStore = new AntiNukeStore(config.DB_PATH);
+const settingsStore = new GuildSettingsStore(config.DB_PATH);
+const universalStore = new UniversalStore(config.DB_PATH);
+const BOT_VERSION = '5.0.0';
+const COMMAND_COUNT = 62;
+const START_TIME = Date.now();
 const recentMessages = new Map(); // AutoMod spam tracking
 
 function snapDays(value) {
@@ -214,8 +233,8 @@ function trendEmbed(guildId, days) {
 }
 
 function helpEmbed() {
-  return baseEmbed('📖 Activity Analyzer — help', {
-    description: 'Every command takes an optional `days` (7, 14, 30 or 90; default 30). `/activity`, `/health` and `/trend` have period buttons; leaderboards paginate with Prev/Next.',
+  return baseEmbed('📖 Universal Bot — help', {
+    description: '**62 commands, one bot for any server.** Activity commands take an optional `days` (7, 14, 30 or 90; default 30). `/activity`, `/health` and `/trend` have period buttons; leaderboards paginate with Prev/Next.',
   }).addFields(
     { name: '📊 Overview', value: '`/activity` — server overview\n`/health` — health score, grade + tips\n`/trend` — daily trend, spikes, forecast\n`/heatmap` — peak hour + busiest weekday\n`/engagement` — reactions/message, per-member ratios\n`/segments` — power / regular / casual / silent', inline: false },
     { name: '👥 People', value: '`/top` — most active members\n`/member @user` — one member\'s stats\n`/streaks` — active-day streaks\n`/voice_top` — voice leaderboard\n`/reactions_top` — reactions + top emojis\n`/retention` — new joiners who posted', inline: false },
@@ -223,6 +242,11 @@ function helpEmbed() {
     { name: '🔒 Mod only', value: '`/activity_scan` — backfill from channel history (run first)\n`/activity_report` — post a summary embed\n`/activity_export` — daily CSV download\n`/inactive` — members who posted nothing\n`/dashboard_export` — JSON bundle for the web dashboard', inline: false },
     { name: '🛡️ Moderation', value: '`/warn` · `/warnings` · `/clear_warnings` — warning system\n`/kick` · `/ban` · `/unban` — remove members\n`/timeout` · `/untimeout` — timeouts\n`/purge` · `/slowmode` · `/lock` · `/unlock` — channel control\n`/modlog` — recent mod actions\nAutoMod deletes spam/invites/mention spam/caps automatically', inline: false },
     { name: '🚨 Anti-nuke', value: '`/antinuke_status` — mode, thresholds, recent events\n`/antinuke_whitelist_add` · `/antinuke_whitelist_remove` · `/antinuke_whitelist`\n`/lockdown` · `/unlockdown` — lock/unlock all channels (admin)\n`/antinuke_test` — simulate thresholds, harms nobody\nDefault mode is **alert only** — nobody is auto-banned', inline: false },
+    { name: '👋 Welcome & goodbye', value: 'Welcome/goodbye embeds post automatically on join/leave\n`/set_welcome` · `/set_goodbye` — channel, message, colour (Manage Server)\n`/welcome_test` · `/goodbye_test` — preview the embed\n`/autorole` — role given to new members · `/welcome_config` — current setup\nPlaceholders: `{user}` `{username}` `{server}` `{member_count}`', inline: false },
+    { name: '⭐ Leveling', value: '`/rank [@user]` — level, XP, progress bar, rank #\n`/levels_top` — XP leaderboard\n`/set_levelup` — where level-up embeds post (Manage Server)\n15–25 XP per message, 60s cooldown', inline: false },
+    { name: '🧰 Utility', value: '`/ping` · `/serverinfo` · `/userinfo [@user]` · `/avatar [@user]` · `/botinfo`', inline: false },
+    { name: '🗳️ Community', value: '`/poll <question> [options]` — vote with buttons, one vote each\n`/suggest <text>` — suggestion embed with 👍/👎 · `/set_suggestions` (Manage Server)\n`/afk [reason]` — toggle AFK; mentioning you shows your reason\n`/remind <minutes> <text>` — reminder ping when due', inline: false },
+    { name: '🎲 Fun', value: '`/eightball <question>` · `/coinflip` · `/roll [2d6]`', inline: false },
   );
 }
 
@@ -294,7 +318,7 @@ const rankedBuilders = {
 const periodBuilders = { activity: activityEmbed, health: healthEmbed, trend: trendEmbed };
 
 const commands = [
-  new SlashCommandBuilder().setName('help').setDescription('All Activity Analyzer commands, grouped'),
+  new SlashCommandBuilder().setName('help').setDescription('All 62 Universal Bot commands, grouped'),
   new SlashCommandBuilder().setName('activity').setDescription('Server activity overview for the last 7, 14, 30 or 90 days')
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days (7, 14, 30 or 90)')),
   new SlashCommandBuilder().setName('top').setDescription('Most active members in the last 7, 14, 30 or 90 days')
@@ -377,6 +401,49 @@ const commands = [
   new SlashCommandBuilder().setName('lockdown').setDescription('Lock ALL text channels for @everyone (Administrator)'),
   new SlashCommandBuilder().setName('unlockdown').setDescription('Unlock all text channels after a lockdown (Administrator)'),
   new SlashCommandBuilder().setName('antinuke_test').setDescription('Simulate anti-nuke thresholds — harms nobody (admin)'),
+  new SlashCommandBuilder().setName('set_welcome').setDescription('Set welcome channel/message/colour/image (Manage Server)')
+    .addChannelOption((o) => o.setName('channel').setDescription('Channel for welcome embeds').addChannelTypes(ChannelType.GuildText).setRequired(true))
+    .addStringOption((o) => o.setName('message').setDescription('Template with {user} {username} {server} {member_count}'))
+    .addStringOption((o) => o.setName('color').setDescription('Hex colour like #5865F2'))
+    .addStringOption((o) => o.setName('image_url').setDescription('Banner image URL for the welcome embed')),
+  new SlashCommandBuilder().setName('set_goodbye').setDescription('Set goodbye channel/message/colour (Manage Server)')
+    .addChannelOption((o) => o.setName('channel').setDescription('Channel for goodbye embeds').addChannelTypes(ChannelType.GuildText).setRequired(true))
+    .addStringOption((o) => o.setName('message').setDescription('Template with {user} {username} {server} {member_count}'))
+    .addStringOption((o) => o.setName('color').setDescription('Hex colour like #99AAB5')),
+  new SlashCommandBuilder().setName('welcome_test').setDescription('Preview the welcome embed for yourself (Manage Server)'),
+  new SlashCommandBuilder().setName('goodbye_test').setDescription('Preview the goodbye embed for yourself (Manage Server)'),
+  new SlashCommandBuilder().setName('autorole').setDescription('Set/clear the role given to new members (Manage Server)')
+    .addRoleOption((o) => o.setName('role').setDescription('Role to give on join — omit to clear the autorole')),
+  new SlashCommandBuilder().setName('welcome_config').setDescription('Show welcome/goodbye/autorole setup (Manage Server)'),
+  new SlashCommandBuilder().setName('set_levelup').setDescription('Set/clear the level-up announcement channel (Manage Server)')
+    .addChannelOption((o) => o.setName('channel').setDescription('Channel for level-up embeds — omit to use the message channel').addChannelTypes(ChannelType.GuildText)),
+  new SlashCommandBuilder().setName('rank').setDescription('Your level, XP, progress and rank')
+    .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
+  new SlashCommandBuilder().setName('levels_top').setDescription('XP leaderboard — top members by level'),
+  new SlashCommandBuilder().setName('ping').setDescription('Bot latency'),
+  new SlashCommandBuilder().setName('serverinfo').setDescription('Server information'),
+  new SlashCommandBuilder().setName('userinfo').setDescription('Member information')
+    .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
+  new SlashCommandBuilder().setName('avatar').setDescription("Show a member's avatar, full size")
+    .addUserOption((o) => o.setName('user').setDescription('Member (default: you)')),
+  new SlashCommandBuilder().setName('botinfo').setDescription('About this Universal Bot'),
+  new SlashCommandBuilder().setName('poll').setDescription('Start a poll with vote buttons')
+    .addStringOption((o) => o.setName('question').setDescription('Poll question').setRequired(true))
+    .addStringOption((o) => o.setName('options').setDescription('Comma-separated options, max 5 (default Yes, No)')),
+  new SlashCommandBuilder().setName('suggest').setDescription('Send a suggestion to the suggestions channel')
+    .addStringOption((o) => o.setName('text').setDescription('Your suggestion').setRequired(true)),
+  new SlashCommandBuilder().setName('set_suggestions').setDescription('Set the suggestions channel (Manage Server)')
+    .addChannelOption((o) => o.setName('channel').setDescription('Channel where /suggest posts').addChannelTypes(ChannelType.GuildText).setRequired(true)),
+  new SlashCommandBuilder().setName('afk').setDescription('Toggle AFK status with an optional reason')
+    .addStringOption((o) => o.setName('reason').setDescription('Why you are away (shown when someone mentions you)')),
+  new SlashCommandBuilder().setName('remind').setDescription('Set a reminder (1 minute to 30 days)')
+    .addIntegerOption((o) => o.setName('minutes').setDescription('Minutes from now (1-43200)').setRequired(true))
+    .addStringOption((o) => o.setName('text').setDescription('What to remind you about').setRequired(true)),
+  new SlashCommandBuilder().setName('eightball').setDescription('Ask the magic 8-ball')
+    .addStringOption((o) => o.setName('question').setDescription('Your yes/no question').setRequired(true)),
+  new SlashCommandBuilder().setName('coinflip').setDescription('Flip a coin'),
+  new SlashCommandBuilder().setName('roll').setDescription('Roll dice, e.g. 2d6 or d20')
+    .addStringOption((o) => o.setName('dice').setDescription('Dice like 2d6, d20, 3d8 (default 1d6)')),
 ].map((c) => c.toJSON());
 
 const client = new Client({
@@ -392,7 +459,8 @@ const client = new Client({
 });
 
 client.once('ready', async () => {
-  console.log(`Logged in as ${client.user.tag} - Activity Analyzer Bot (JS) v4 ready`);
+  console.log(`Logged in as ${client.user.tag} - Universal Bot (JS) v${BOT_VERSION} ready`);
+  startReminderLoop();
   try {
     const rest = new REST({ version: '10' }).setToken(TOKEN);
     if (GUILD_ID) {
@@ -418,7 +486,10 @@ client.on('messageCreate', async (message) => {
     hasAttachment: message.attachments.size > 0,
   });
   // AutoMod runs after tracking and can never break it.
-  try { await runAutomod(message); } catch (e) { console.error(`AutoMod error (tracking unaffected): ${e.message}`); }
+  let automodViolation = false;
+  try { automodViolation = await runAutomod(message); } catch (e) { console.error(`AutoMod error (tracking unaffected): ${e.message}`); }
+  // AFK + XP leveling also run after tracking, fully guarded.
+  try { await handleMessageUniversal(message, automodViolation); } catch (e) { console.error(`Universal message handler error (tracking unaffected): ${e.message}`); }
 });
 
 client.on('messageReactionAdd', async (reaction, user) => {
@@ -446,11 +517,13 @@ client.on('voiceStateUpdate', (oldState, newState) => {
   }
 });
 
-client.on('guildMemberAdd', (member) => {
+client.on('guildMemberAdd', async (member) => {
   store.logMemberEvent(member.guild.id, member.id, String(member.user), 'join');
+  try { await sendWelcome(member); } catch (e) { console.error(`Welcome error: ${e.message}`); }
 });
 client.on('guildMemberRemove', async (member) => {
   store.logMemberEvent(member.guild.id, member.id, String(member.user), 'leave');
+  try { await sendGoodbye(member); } catch (e) { console.error(`Goodbye error: ${e.message}`); }
   // Kick detection is best-effort via audit log (no kick event exists).
   try {
     const actor = await auditActor(member.guild, AuditLogEvent.MemberKick, member.id);
@@ -559,11 +632,11 @@ async function finishMod(interaction, action, target, targetId, reason, title, {
 }
 
 async function runAutomod(message) {
-  if (!config.AUTOMOD_ENABLED || !message.guild) return;
+  if (!config.AUTOMOD_ENABLED || !message.guild) return false;
   const member = message.member;
   const perms = member?.permissions;
   if (perms?.has(PermissionFlagsBits.Administrator)
-    || perms?.has(PermissionFlagsBits.ManageMessages)) return;
+    || perms?.has(PermissionFlagsBits.ManageMessages)) return false;
   const now = Date.now() / 1000;
   const key = `${message.guild.id}:${message.author.id}`;
   const recent = (recentMessages.get(key) || []).filter((t) => now - t <= 10);
@@ -571,7 +644,7 @@ async function runAutomod(message) {
   recentMessages.set(key, recent);
   const violations = checkMessage(message.content, recent,
     { blockedWords: config.AUTOMOD_BLOCKED_WORDS });
-  if (!violations.length) return;
+  if (!violations.length) return false;
   const kinds = violations.map((v) => v.kind).join(', ');
   await message.delete().catch(() => {});
   const count = modStore.warn({
@@ -606,6 +679,7 @@ async function runAutomod(message) {
     });
     setTimeout(() => notice.delete().catch(() => {}), 8000);
   } catch { /* channel may not be writable */ }
+  return true;
 }
 
 async function auditActor(guild, type, targetId) {
@@ -903,6 +977,603 @@ async function handleModCommand(interaction, guildId) {
   }
 }
 
+// ---------- Universal Bot (v5): welcome, leveling, utility, community, fun ----------
+
+const polls = new Map(); // messageId -> { poll, authorName } (in-memory)
+let reminderTimer = null;
+
+function settingsDefaults() {
+  return {
+    welcome_message: config.WELCOME_MESSAGE,
+    goodbye_message: config.GOODBYE_MESSAGE,
+    welcome_color: config.WELCOME_COLOR,
+    goodbye_color: config.GOODBYE_COLOR,
+    welcome_image_url: config.WELCOME_IMAGE_URL || '',
+    dm_welcome: config.DM_WELCOME ? 'true' : 'false',
+    autorole_id: config.AUTOROLE_ID || '',
+  };
+}
+
+function guildSettings(guild) {
+  return settingsStore.getAll(String(guild.id), settingsDefaults());
+}
+
+function truthy(value) {
+  return ['1', 'true', 'yes', 'on'].includes(String(value || '').trim().toLowerCase());
+}
+
+function resolveChannel(guild, channelId, channelName) {
+  if (!guild) return null;
+  if (channelId) {
+    const ch = guild.channels.cache.get(String(channelId));
+    if (ch) return ch;
+  }
+  if (channelName) {
+    return guild.channels.cache.find(
+      (c) => c.name === channelName && c.isTextBased()) || null;
+  }
+  return null;
+}
+
+function welcomeChannel(guild, settings) {
+  return resolveChannel(guild, settings.welcome_channel_id, config.WELCOME_CHANNEL_NAME);
+}
+
+function goodbyeChannel(guild, settings) {
+  // Only a configured/found goodbye channel — no fallback to welcome.
+  return resolveChannel(guild, settings.goodbye_channel_id, config.GOODBYE_CHANNEL_NAME);
+}
+
+function suggestionsChannel(guild, settings) {
+  return resolveChannel(guild, settings.suggestions_channel_id, config.SUGGESTIONS_CHANNEL_NAME);
+}
+
+function embedFromData(data, footerExtra) {
+  const embed = baseEmbed(data.title, {
+    description: data.description, colour: data.color, footerExtra,
+  });
+  embed.setFooter({
+    text: [data.footer, footerExtra, FOOTER_TAG].filter(Boolean).join(' • '),
+  });
+  if (data.fields.length) embed.addFields(data.fields);
+  if (data.thumbnailUrl) embed.setThumbnail(data.thumbnailUrl);
+  if (data.imageUrl) embed.setImage(data.imageUrl);
+  return embed;
+}
+
+function welcomeDataFor(member, settings) {
+  return buildWelcomeEmbedData({
+    username: String(member.user),
+    serverName: member.guild.name,
+    memberCount: member.guild.memberCount,
+    userMention: `<@${member.id}>`,
+    avatarUrl: member.user.displayAvatarURL({ size: 256 }),
+    accountCreatedAt: member.user.createdAt,
+    joinedAt: member.joinedAt,
+    messageTemplate: settings.welcome_message,
+    color: settings.welcome_color,
+    imageUrl: settings.welcome_image_url || null,
+  });
+}
+
+function goodbyeDataFor(member, settings) {
+  return buildGoodbyeEmbedData({
+    username: String(member.user),
+    serverName: member.guild.name,
+    memberCount: member.guild.memberCount,
+    userMention: `<@${member.id}>`,
+    avatarUrl: member.user.displayAvatarURL({ size: 256 }),
+    joinedAt: member.joinedAt,
+    messageTemplate: settings.goodbye_message,
+    color: settings.goodbye_color,
+  });
+}
+
+async function sendWelcome(member) {
+  if (!member.guild || member.user.bot) return;
+  const settings = guildSettings(member.guild);
+  const embed = embedFromData(welcomeDataFor(member, settings), 'Welcome');
+  const channel = welcomeChannel(member.guild, settings);
+  if (channel) {
+    await channel.send({ content: `<@${member.id}>`, embeds: [embed] }).catch(() => {});
+  }
+  if (truthy(settings.dm_welcome)) await dmUser(member.user, embed);
+  if (settings.autorole_id) {
+    const role = member.guild.roles.cache.get(String(settings.autorole_id));
+    if (role) await member.roles.add(role, 'Universal Bot autorole').catch(() => {});
+  }
+}
+
+async function sendGoodbye(member) {
+  if (!member.guild || member.user.bot) return;
+  const settings = guildSettings(member.guild);
+  const channel = goodbyeChannel(member.guild, settings);
+  if (!channel) return;
+  await channel.send({
+    embeds: [embedFromData(goodbyeDataFor(member, settings), 'Goodbye')],
+  }).catch(() => {});
+}
+
+async function handleMessageUniversal(message, automodViolation = false) {
+  const guildId = String(message.guild.id);
+  const author = message.author;
+
+  // Speaking clears your own AFK.
+  if (universalStore.getAfk(guildId, String(author.id))) {
+    universalStore.clearAfk(guildId, String(author.id));
+    try {
+      const notice = await message.channel.send({
+        embeds: [baseEmbed('👋 Welcome back!', {
+          description: `${author}, your AFK status was cleared.`,
+          colour: GREEN, footerExtra: 'AFK',
+        })],
+      });
+      setTimeout(() => notice.delete().catch(() => {}), 8000);
+    } catch { /* channel may not be writable */ }
+  }
+
+  // Mentioning an AFK member shows their reason + since when.
+  for (const mentioned of message.mentions.users.values()) {
+    if (mentioned.bot || mentioned.id === author.id) continue;
+    const afk = universalStore.getAfk(guildId, String(mentioned.id));
+    if (afk) {
+      await message.channel.send({
+        embeds: [baseEmbed('💤 AFK', {
+          description: `**${mentioned}** is AFK: ${afk.reason}\nSince \`${String(afk.ts).slice(0, 16).replace('T', ' ')} UTC\``,
+          colour: ORANGE, footerExtra: 'AFK',
+        })],
+      }).catch(() => {});
+    }
+  }
+
+  // XP leveling (not for AutoMod-removed messages).
+  if (!config.LEVELING_ENABLED || automodViolation) return;
+  const result = universalStore.addXp({
+    guildId,
+    userId: String(author.id),
+    username: String(author),
+    cooldownSeconds: config.XP_COOLDOWN_SECONDS,
+  });
+  if (result.leveledUp) {
+    const settings = guildSettings(message.guild);
+    const channel = resolveChannel(message.guild, settings.levelup_channel_id, null)
+      || message.channel;
+    const embed = baseEmbed('⭐ Level up!', {
+      description: `${author} reached **level ${result.level}**! (${fmt(result.xp)} XP total)`,
+      colour: GREEN, footerExtra: 'Leveling',
+    }).setThumbnail(author.displayAvatarURL({ size: 256 }));
+    await channel.send({ embeds: [embed] }).catch(() => {});
+  }
+}
+
+async function checkReminders() {
+  for (const reminder of universalStore.listDueReminders()) {
+    universalStore.markReminderDone(reminder.id); // first: never loop forever
+    const guild = client.guilds.cache.get(String(reminder.guild_id));
+    const channel = guild?.channels.cache.get(String(reminder.channel_id));
+    if (!channel) continue;
+    await channel.send({
+      content: `<@${reminder.user_id}>`,
+      embeds: [baseEmbed('⏰ Reminder', {
+        description: `<@${reminder.user_id}>, you asked me to remind you: **${reminder.text}**`,
+        footerExtra: 'Reminders',
+      })],
+    }).catch(() => {});
+  }
+}
+
+function startReminderLoop() {
+  if (reminderTimer) return;
+  checkReminders().catch((e) => console.error(`Reminder loop error: ${e.message}`));
+  reminderTimer = setInterval(() => {
+    checkReminders().catch((e) => console.error(`Reminder loop error: ${e.message}`));
+  }, 30000);
+}
+
+function dateText(date) {
+  if (!date) return 'unknown';
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${String(date.getUTCDate()).padStart(2, '0')} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+
+function pollEmbed(poll, authorName) {
+  const results = pollResults(poll);
+  const lines = poll.options.map((option, i) => (
+    `**${i + 1}. ${option}**\n\`${pctBar(results.percentages[i])}\` `
+    + `${results.counts[i]} vote(s) · ${results.percentages[i]}%`
+  ));
+  return baseEmbed(`🗳️ ${poll.question.slice(0, 240)}`, {
+    description: `${lines.join('\n')}\n\n**${results.total}** total vote(s) — `
+      + 'tap a button to vote. One vote per member; tapping another option moves your vote.',
+    footerExtra: `Poll by ${authorName}`,
+  });
+}
+
+function pollRow(poll) {
+  return new ActionRowBuilder().addComponents(
+    poll.options.map((option, i) => new ButtonBuilder()
+      .setCustomId(`poll:${i}`)
+      .setLabel(`${i + 1}. ${option}`.slice(0, 80))
+      .setStyle(ButtonStyle.Primary)),
+  );
+}
+
+async function handleUniversalCommand(interaction, guildId) {
+  const name = interaction.commandName;
+  const guild = interaction.guild;
+  const manageServer = () => requirePerm(interaction, PermissionFlagsBits.ManageGuild, 'Manage Server');
+
+  if (name === 'set_welcome') {
+    if (!await manageServer()) return;
+    const channel = interaction.options.getChannel('channel');
+    const message = interaction.options.getString('message');
+    const color = interaction.options.getString('color');
+    const imageUrl = interaction.options.getString('image_url');
+    if (message && message.length > 1000) {
+      await interaction.reply({ embeds: [emptyEmbed('💬 Message too long', 'Welcome message must be 1000 characters or less.')], ephemeral: true });
+      return;
+    }
+    if (color && !isValidColor(color)) {
+      await interaction.reply({ embeds: [emptyEmbed('🎨 Invalid colour', 'Use a hex colour like `#5865F2`.')], ephemeral: true });
+      return;
+    }
+    if (imageUrl && !/^https?:\/\//.test(imageUrl)) {
+      await interaction.reply({ embeds: [emptyEmbed('🖼️ Invalid image URL', 'The image URL must start with http:// or https://.')], ephemeral: true });
+      return;
+    }
+    settingsStore.setSetting(guildId, 'welcome_channel_id', channel.id);
+    if (message) settingsStore.setSetting(guildId, 'welcome_message', message);
+    if (color) settingsStore.setSetting(guildId, 'welcome_color', color);
+    if (imageUrl) settingsStore.setSetting(guildId, 'welcome_image_url', imageUrl);
+    await interaction.reply({
+      embeds: [baseEmbed('👋 Welcome set up', {
+        description: `Welcome embeds will post in ${channel} when a member joins. Preview with \`/welcome_test\`.`,
+        colour: GREEN, footerExtra: 'Welcome',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'set_goodbye') {
+    if (!await manageServer()) return;
+    const channel = interaction.options.getChannel('channel');
+    const message = interaction.options.getString('message');
+    const color = interaction.options.getString('color');
+    if (message && message.length > 1000) {
+      await interaction.reply({ embeds: [emptyEmbed('💬 Message too long', 'Goodbye message must be 1000 characters or less.')], ephemeral: true });
+      return;
+    }
+    if (color && !isValidColor(color)) {
+      await interaction.reply({ embeds: [emptyEmbed('🎨 Invalid colour', 'Use a hex colour like `#99AAB5`.')], ephemeral: true });
+      return;
+    }
+    settingsStore.setSetting(guildId, 'goodbye_channel_id', channel.id);
+    if (message) settingsStore.setSetting(guildId, 'goodbye_message', message);
+    if (color) settingsStore.setSetting(guildId, 'goodbye_color', color);
+    await interaction.reply({
+      embeds: [baseEmbed('👋 Goodbye set up', {
+        description: `Goodbye embeds will post in ${channel} when a member leaves. Preview with \`/goodbye_test\`.`,
+        colour: GREEN, footerExtra: 'Goodbye',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'welcome_test' || name === 'goodbye_test') {
+    if (!await manageServer()) return;
+    const settings = guildSettings(guild);
+    const isWelcome = name === 'welcome_test';
+    const data = isWelcome
+      ? welcomeDataFor(interaction.member, settings)
+      : goodbyeDataFor(interaction.member, settings);
+    await interaction.reply({
+      content: isWelcome
+        ? 'Preview only — this is what new members will see:'
+        : 'Preview only — this is what posts when a member leaves:',
+      embeds: [embedFromData(data, isWelcome ? 'Welcome test' : 'Goodbye test')],
+      ephemeral: true,
+    });
+  } else if (name === 'autorole') {
+    if (!await manageServer()) return;
+    const role = interaction.options.getRole('role');
+    if (!role) {
+      settingsStore.setSetting(guildId, 'autorole_id', null);
+      await interaction.reply({
+        embeds: [baseEmbed('🎭 Autorole cleared', {
+          description: 'New members will not get an automatic role.',
+          colour: GREEN, footerExtra: 'Welcome',
+        })],
+        ephemeral: true,
+      });
+      return;
+    }
+    if (role.id === guild.id) {
+      await interaction.reply({ embeds: [emptyEmbed('🎭 Pick a real role', 'The autorole cannot be @everyone.')], ephemeral: true });
+      return;
+    }
+    settingsStore.setSetting(guildId, 'autorole_id', role.id);
+    await interaction.reply({
+      embeds: [baseEmbed('🎭 Autorole set', {
+        description: `New members will get ${role} automatically.\nThe bot needs **Manage Roles** and its role must be **above** ${role} in Server Settings > Roles, or Discord blocks it.`,
+        colour: GREEN, footerExtra: 'Welcome',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'welcome_config') {
+    if (!await manageServer()) return;
+    const settings = guildSettings(guild);
+    const welcomeCh = welcomeChannel(guild, settings);
+    const goodbyeCh = goodbyeChannel(guild, settings);
+    const suggestionsCh = suggestionsChannel(guild, settings);
+    const levelupCh = resolveChannel(guild, settings.levelup_channel_id, null);
+    const autorole = settings.autorole_id
+      ? guild.roles.cache.get(String(settings.autorole_id)) : null;
+    const hex = (v, fb) => `#${parseColor(v, fb).toString(16).toUpperCase().padStart(6, '0')}`;
+    const embed = baseEmbed('👋 Welcome configuration', {
+      description: 'Per-guild settings override `.env` defaults. Change them with `/set_welcome`, `/set_goodbye`, `/autorole`, `/set_suggestions`, `/set_levelup`.',
+      footerExtra: 'Welcome',
+    }).addFields(
+      { name: '👋 Welcome channel', value: welcomeCh ? `${welcomeCh}` : `none found (create #${config.WELCOME_CHANNEL_NAME} or /set_welcome)`, inline: true },
+      { name: '🚪 Goodbye channel', value: goodbyeCh ? `${goodbyeCh}` : `none found (create #${config.GOODBYE_CHANNEL_NAME} or /set_goodbye)`, inline: true },
+      { name: '🎭 Autorole', value: autorole ? `${autorole}` : 'not set', inline: true },
+      { name: '💬 Welcome message', value: `\`${String(settings.welcome_message).slice(0, 500)}\``, inline: false },
+      { name: '💬 Goodbye message', value: `\`${String(settings.goodbye_message).slice(0, 500)}\``, inline: false },
+      { name: '🎨 Colours', value: `Welcome \`${hex(settings.welcome_color)}\` · Goodbye \`${hex(settings.goodbye_color, 0x99aab5)}\``, inline: true },
+      { name: '✉️ DM welcome', value: truthy(settings.dm_welcome) ? 'on' : 'off', inline: true },
+      { name: '🖼️ Welcome image', value: settings.welcome_image_url || 'not set', inline: true },
+      { name: '💡 Suggestions channel', value: suggestionsCh ? `${suggestionsCh}` : 'not set', inline: true },
+      { name: '⭐ Level-up channel', value: levelupCh ? `${levelupCh}` : 'same channel as the message', inline: true },
+    );
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  } else if (name === 'set_levelup') {
+    if (!await manageServer()) return;
+    const channel = interaction.options.getChannel('channel');
+    settingsStore.setSetting(guildId, 'levelup_channel_id', channel ? channel.id : null);
+    await interaction.reply({
+      embeds: [baseEmbed(channel ? '⭐ Level-up channel set' : '⭐ Level-up channel cleared', {
+        description: channel
+          ? `Level-up embeds will post in ${channel}.`
+          : 'Level-up embeds will post in the channel where the member leveled up.',
+        colour: GREEN, footerExtra: 'Leveling',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'rank') {
+    const target = interaction.options.getMember('user') || interaction.member;
+    const data = universalStore.getRank(guildId, String(target.id));
+    const embed = baseEmbed(`⭐ ${target.user} — level ${data.level}`, {
+      description: `\`${pctBar(data.pct, 20)}\` ${data.pct}%\n`
+        + `${fmt(data.intoLevel)} / ${fmt(data.nextLevelXp - data.currentLevelXp)} XP `
+        + `to level ${data.level + 1} (${fmt(data.neededForNext)} XP to go)`,
+      colour: data.xp ? GREEN : ORANGE, footerExtra: 'Leveling',
+    }).addFields(
+      { name: '✨ Total XP', value: `**${fmt(data.xp)}**`, inline: true },
+      {
+        name: '🏅 Rank',
+        value: data.rank ? `**#${data.rank}** of ${data.totalRanked}` : 'unranked — send a message to earn XP',
+        inline: true,
+      },
+      { name: '💬 Messages counted', value: `**${fmt(data.messages)}**`, inline: true },
+    ).setThumbnail(target.user.displayAvatarURL({ size: 256 }));
+    await interaction.reply({ embeds: [embed] });
+  } else if (name === 'levels_top') {
+    const rows = universalStore.topLevels(guildId, 10);
+    if (!rows.length) {
+      await interaction.reply({
+        embeds: [emptyEmbed('⭐ No XP yet', 'Nobody has earned XP yet — send a message to start leveling.')],
+        ephemeral: true,
+      });
+      return;
+    }
+    const peak = rows[0].xp;
+    const lines = rows.map((row, i) => (
+      `${rankBadge(i + 1)} **${row.username}** — level **${row.level}**\n`
+      + `\`${bar(row.xp, peak)}\` ${fmt(row.xp)} XP · ${fmt(row.messages)} msgs`
+    ));
+    await interaction.reply({
+      embeds: [baseEmbed('⭐ XP leaderboard', { description: lines.join('\n'), footerExtra: 'Leveling' })],
+    });
+  } else if (name === 'ping') {
+    await interaction.reply({
+      embeds: [baseEmbed('🏓 Pong!', {
+        description: `Gateway latency: **${Math.round(client.ws.ping)} ms**`,
+        colour: GREEN, footerExtra: 'Utility',
+      })],
+    });
+  } else if (name === 'serverinfo') {
+    const textCount = guild.channels.cache.filter((c) => c.type === 0).size;
+    const voiceCount = guild.channels.cache.filter((c) => c.type === 2).size;
+    const embed = baseEmbed(`🏠 ${guild.name}`, {
+      description: `Created **${dateText(guild.createdAt)}**`, footerExtra: 'Utility',
+    }).addFields(
+      { name: '👑 Owner', value: `<@${guild.ownerId}>`, inline: true },
+      { name: '👥 Members', value: guild.memberCount ? `**${fmt(guild.memberCount)}**` : '—', inline: true },
+      { name: '📺 Channels', value: `**${textCount}** text · **${voiceCount}** voice`, inline: true },
+      { name: '🎭 Roles', value: `**${guild.roles.cache.size}**`, inline: true },
+      { name: '🚀 Boosts', value: `**${guild.premiumSubscriptionCount || 0}** (level ${guild.premiumTier})`, inline: true },
+      { name: '🆔 Server ID', value: `\`${guild.id}\``, inline: true },
+    );
+    if (guild.iconURL()) embed.setThumbnail(guild.iconURL());
+    await interaction.reply({ embeds: [embed] });
+  } else if (name === 'userinfo') {
+    const target = interaction.options.getMember('user') || interaction.member;
+    const roles = [...target.roles.cache.values()]
+      .filter((r) => r.id !== guild.id).map((r) => `${r}`);
+    const embed = baseEmbed(`👤 ${target.user}`, { footerExtra: 'Utility' }).addFields(
+      { name: '🆔 User ID', value: `\`${target.id}\``, inline: true },
+      { name: '📅 Account created', value: dateText(target.user.createdAt), inline: true },
+      { name: '🕐 Joined server', value: dateText(target.joinedAt), inline: true },
+      { name: '🤖 Bot', value: target.user.bot ? 'yes' : 'no', inline: true },
+      { name: '🎭 Roles', value: roles.length ? roles.slice(0, 15).join(', ').slice(0, 1000) : 'none', inline: false },
+    ).setThumbnail(target.user.displayAvatarURL({ size: 256 }));
+    await interaction.reply({ embeds: [embed] });
+  } else if (name === 'avatar') {
+    const target = interaction.options.getMember('user') || interaction.member;
+    const url = target.user.displayAvatarURL({ size: 1024 });
+    await interaction.reply({
+      embeds: [baseEmbed(`🖼️ ${target.user}'s avatar`, {
+        description: `[Open full size](${url})`, footerExtra: 'Utility',
+      }).setImage(url)],
+    });
+  } else if (name === 'botinfo') {
+    const embed = baseEmbed('🤖 Universal Bot', {
+      description: 'One bot for any server: activity analytics, moderation, AutoMod, anti-nuke, welcome/goodbye, leveling, utility, polls, suggestions, AFK, reminders and fun.',
+      footerExtra: 'Utility',
+    }).addFields(
+      { name: '🏷️ Version', value: `**${BOT_VERSION}**`, inline: true },
+      { name: '⌨️ Commands', value: `**${COMMAND_COUNT}**`, inline: true },
+      { name: '⏱️ Uptime', value: formatDuration((Date.now() - START_TIME) / 1000), inline: true },
+      { name: '🏠 Servers', value: `**${client.guilds.cache.size}**`, inline: true },
+      { name: '🏓 Latency', value: `**${Math.round(client.ws.ping)} ms**`, inline: true },
+      { name: '📖 Help', value: '`/help` lists every command', inline: true },
+    );
+    if (client.user) embed.setThumbnail(client.user.displayAvatarURL({ size: 256 }));
+    await interaction.reply({ embeds: [embed] });
+  } else if (name === 'poll') {
+    const question = interaction.options.getString('question');
+    const options = interaction.options.getString('options');
+    let poll;
+    try {
+      poll = createPoll(question, options ? options.split(',') : null);
+    } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('🗳️ Poll not created', e.message)], ephemeral: true });
+      return;
+    }
+    const authorName = String(interaction.user);
+    const message = await interaction.reply({
+      embeds: [pollEmbed(poll, authorName)],
+      components: [pollRow(poll)],
+      fetchReply: true,
+    });
+    polls.set(message.id, { poll, authorName });
+  } else if (name === 'suggest') {
+    const text = interaction.options.getString('text');
+    const channel = suggestionsChannel(guild, guildSettings(guild));
+    if (!channel) {
+      await interaction.reply({
+        embeds: [emptyEmbed('💡 No suggestions channel',
+          `Ask a mod to create **#${config.SUGGESTIONS_CHANNEL_NAME}** or run \`/set_suggestions\`.`)],
+        ephemeral: true,
+      });
+      return;
+    }
+    const embed = baseEmbed('💡 Suggestion', {
+      description: text.slice(0, 2000), footerExtra: 'Suggestions',
+    }).addFields(
+      { name: '👤 Suggested by', value: `${interaction.user}`, inline: true },
+      { name: '🗳️ Vote', value: 'React 👍 or 👎 below', inline: true },
+    ).setThumbnail(interaction.user.displayAvatarURL({ size: 256 }));
+    try {
+      const message = await channel.send({ embeds: [embed] });
+      await message.react('👍');
+      await message.react('👎');
+    } catch {
+      await interaction.reply({
+        embeds: [emptyEmbed('💡 Could not post', `I cannot post in ${channel} — check my permissions.`)],
+        ephemeral: true,
+      });
+      return;
+    }
+    await interaction.reply({
+      embeds: [baseEmbed('💡 Suggestion sent', {
+        description: `Posted in ${channel} for 👍/👎 voting.`,
+        colour: GREEN, footerExtra: 'Suggestions',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'set_suggestions') {
+    if (!await manageServer()) return;
+    const channel = interaction.options.getChannel('channel');
+    settingsStore.setSetting(guildId, 'suggestions_channel_id', channel.id);
+    await interaction.reply({
+      embeds: [baseEmbed('💡 Suggestions channel set', {
+        description: `\`/suggest\` will post in ${channel}.`,
+        colour: GREEN, footerExtra: 'Suggestions',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'afk') {
+    const reason = interaction.options.getString('reason');
+    const userId = String(interaction.user.id);
+    if (universalStore.getAfk(guildId, userId)) {
+      universalStore.clearAfk(guildId, userId);
+      await interaction.reply({
+        embeds: [baseEmbed('👋 Welcome back!', {
+          description: 'Your AFK status was cleared.', colour: GREEN, footerExtra: 'AFK',
+        })],
+        ephemeral: true,
+      });
+      return;
+    }
+    universalStore.setAfk({
+      guildId, userId, username: String(interaction.user), reason: reason || 'AFK',
+    });
+    await interaction.reply({
+      embeds: [baseEmbed('💤 You are now AFK', {
+        description: `Reason: **${reason || 'AFK'}**\nAnyone who mentions you will see this. Run \`/afk\` again or send a message to clear it.`,
+        colour: ORANGE, footerExtra: 'AFK',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'remind') {
+    const minutes = interaction.options.getInteger('minutes');
+    const text = interaction.options.getString('text');
+    if (minutes < 1 || minutes > 43200) {
+      await interaction.reply({
+        embeds: [emptyEmbed('⏰ Invalid time', 'Minutes must be between 1 and 43200 (30 days).')],
+        ephemeral: true,
+      });
+      return;
+    }
+    const dueTs = Date.now() / 1000 + minutes * 60;
+    universalStore.addReminder({
+      guildId,
+      channelId: String(interaction.channelId),
+      userId: String(interaction.user.id),
+      text: text.slice(0, 500),
+      dueTs,
+      username: String(interaction.user),
+    });
+    await interaction.reply({
+      embeds: [baseEmbed('⏰ Reminder set', {
+        description: `I will ping you in this channel <t:${Math.floor(dueTs)}:R>: **${text.slice(0, 500)}**\nReminders fire while the bot is online; overdue ones fire on restart.`,
+        colour: GREEN, footerExtra: 'Reminders',
+      })],
+      ephemeral: true,
+    });
+  } else if (name === 'eightball') {
+    const question = interaction.options.getString('question');
+    await interaction.reply({
+      embeds: [baseEmbed('🎱 Magic 8-ball', {
+        description: `**Q:** ${question.slice(0, 500)}\n**A:** ${eightball()}`,
+        footerExtra: 'Fun',
+      })],
+    });
+  } else if (name === 'coinflip') {
+    await interaction.reply({
+      embeds: [baseEmbed('🪙 Coin flip', {
+        description: `It landed on **${coinflip()}**!`, footerExtra: 'Fun',
+      })],
+    });
+  } else if (name === 'roll') {
+    const dice = interaction.options.getString('dice') || '1d6';
+    let result;
+    try {
+      result = rollDice(dice);
+    } catch (e) {
+      await interaction.reply({
+        embeds: [emptyEmbed('🎲 Invalid dice', `${e.message}. Try \`/roll dice:2d6\`.`)],
+        ephemeral: true,
+      });
+      return;
+    }
+    await interaction.reply({
+      embeds: [baseEmbed(`🎲 Rolled ${result.spec}`, {
+        description: `**${result.total}**${result.count > 1 ? `  (${result.rolls.join(' + ')})` : ''}`,
+        footerExtra: 'Fun',
+      })],
+    });
+  }
+}
+
+
 async function requireMod(interaction) {
   if (interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)) return true;
   await interaction.reply({
@@ -918,7 +1589,21 @@ client.on('interactionCreate', async (interaction) => {
     try {
       const parts = interaction.customId.split(':');
       const guildId = String(interaction.guildId);
-      if (parts[0] === 'period') {
+      if (parts[0] === 'poll') {
+        const entry = polls.get(interaction.message.id);
+        if (!entry) {
+          await interaction.reply({
+            embeds: [emptyEmbed('🗳️ Poll expired', 'This poll was created before the bot restarted, so its buttons no longer work. Start a new /poll.')],
+            ephemeral: true,
+          });
+          return;
+        }
+        votePoll(entry.poll, String(interaction.user.id), parseInt(parts[1], 10));
+        await interaction.update({
+          embeds: [pollEmbed(entry.poll, entry.authorName)],
+          components: [pollRow(entry.poll)],
+        });
+      } else if (parts[0] === 'period') {
         const [, command, daysStr] = parts;
         const days = snapDays(parseInt(daysStr, 10));
         const builder = periodBuilders[command];
@@ -1145,6 +1830,12 @@ client.on('interactionCreate', async (interaction) => {
       'antinuke_status', 'antinuke_whitelist_add', 'antinuke_whitelist_remove', 'antinuke_whitelist',
       'lockdown', 'unlockdown', 'antinuke_test'].includes(interaction.commandName)) {
       await handleModCommand(interaction, guildId);
+    } else if (['set_welcome', 'set_goodbye', 'welcome_test', 'goodbye_test',
+      'autorole', 'welcome_config', 'set_levelup', 'rank', 'levels_top',
+      'ping', 'serverinfo', 'userinfo', 'avatar', 'botinfo', 'poll',
+      'suggest', 'set_suggestions', 'afk', 'remind', 'eightball',
+      'coinflip', 'roll'].includes(interaction.commandName)) {
+      await handleUniversalCommand(interaction, guildId);
     } else if (interaction.commandName === 'dashboard_export') {
       if (!await requireMod(interaction)) return;
       const bundle = store.getDashboardBundle(guildId, days, totalMembers);

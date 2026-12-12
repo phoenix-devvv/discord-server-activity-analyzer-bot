@@ -43,4 +43,21 @@ module.exports = {
     ? (process.env.ANTI_NUKE_ACTION || 'alert').trim().toLowerCase() : 'alert',
   ANTI_NUKE_WINDOW_SECONDS: intEnv('ANTI_NUKE_WINDOW_SECONDS', 60),
   ANTI_NUKE_TRUSTED_IDS: listEnv('ANTI_NUKE_TRUSTED_IDS'),
+
+  // Universal Bot (v5): welcome/goodbye, leveling, community.
+  // Per-guild /set_welcome etc. overrides these .env defaults.
+  WELCOME_CHANNEL_NAME: process.env.WELCOME_CHANNEL_NAME || 'welcome',
+  GOODBYE_CHANNEL_NAME: process.env.GOODBYE_CHANNEL_NAME || 'goodbye',
+  WELCOME_MESSAGE: process.env.WELCOME_MESSAGE
+    || 'Welcome {user} to {server}! You are member #{member_count} 🎉',
+  GOODBYE_MESSAGE: process.env.GOODBYE_MESSAGE
+    || '{username} left {server}. We are now {member_count} members.',
+  WELCOME_COLOR: process.env.WELCOME_COLOR || '#5865F2',
+  GOODBYE_COLOR: process.env.GOODBYE_COLOR || '#99AAB5',
+  WELCOME_IMAGE_URL: (process.env.WELCOME_IMAGE_URL || '').trim() || null,
+  DM_WELCOME: boolEnv('DM_WELCOME', false),
+  AUTOROLE_ID: (process.env.AUTOROLE_ID || '').trim() || null,
+  SUGGESTIONS_CHANNEL_NAME: process.env.SUGGESTIONS_CHANNEL_NAME || 'suggestions',
+  LEVELING_ENABLED: boolEnv('LEVELING_ENABLED', true),
+  XP_COOLDOWN_SECONDS: intEnv('XP_COOLDOWN_SECONDS', 60),
 };

@@ -3,7 +3,7 @@
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.5"
   },
-  "description": "Discord Server Activity Analyzer Bot (JavaScript / discord.js) \u2014 activity analytics, moderation, AutoMod and anti-nuke",
+  "description": "Universal Bot (JavaScript / discord.js) \u2014 activity analytics, moderation, AutoMod, anti-nuke, welcome/goodbye, leveling, utility, polls, AFK, reminders, fun",
   "engines": {
     "node": ">=22.5.0"
   },
@@ -11,7 +11,7 @@
   "name": "discord-server-activity-analyzer-bot-js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node test_activity.js && node test_moderation.js"
+    "test": "node test_activity.js && node test_moderation.js && node test_universal.js"
   },
-  "version": "4.0.0"
+  "version": "5.0.0"
 }
