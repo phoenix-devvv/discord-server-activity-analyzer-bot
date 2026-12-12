@@ -1,6 +1,6 @@
 /**
- * Discord Server Activity Analyzer Bot - JS version (discord.js v14), v3 UI redesign
- * Mirrors bot.py exactly: same 20 slash commands, same tracking, same SQLite data.
+ * Discord Server Activity Analyzer Bot - JS version (discord.js v14), v4 moderation + anti-nuke
+ * Mirrors bot.py exactly: same 40 slash commands, same tracking, same SQLite data.
  *
  * UI v3: every reply is a designed embed (shared author / footer /
  * timestamp / colour system, progress bars, medal badges, sparklines).
@@ -13,14 +13,21 @@
  * /activity_scan (mod), /activity_report (mod), /activity_export (mod),
  * /health, /trend, /streaks, /engagement, /voice_top, /reactions_top,
  * /dead_channels, /inactive (mod), /retention, /segments,
- * /dashboard_export (mod).
+ * /dashboard_export (mod), plus moderation (/warn /warnings
+ * /clear_warnings /kick /ban /unban /timeout /untimeout /purge
+ * /slowmode /lock /unlock /modlog + AutoMod) and anti-nuke
+ * (/antinuke_status /antinuke_whitelist_add /antinuke_whitelist_remove
+ * /antinuke_whitelist /lockdown /unlockdown /antinuke_test).
+ * Anti-nuke defaults to ALERT ONLY — nobody is auto-banned.
  *
  * Setup: see README.md in this folder. Needs Message Content + Server
  * Members + Voice States intents, and a token in .env. Never share it.
  */
-const { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, GatewayIntentBits, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } = require('discord.js');
+const { ActionRowBuilder, AttachmentBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, Client, EmbedBuilder, GatewayIntentBits, PermissionFlagsBits, REST, Routes, SlashCommandBuilder } = require('discord.js');
 const config = require('./config');
 const { ActivityStore } = require('./activity');
+const { ModerationStore, checkMessage, escalationFor } = require('./moderation');
+const { AntiNukeStore, DEFAULT_THRESHOLDS } = require('./antinuke');
 
 const TOKEN = config.DISCORD_TOKEN;
 const GUILD_ID = config.GUILD_ID;
@@ -36,6 +43,9 @@ const AUTHOR = 'Activity Analyzer';
 const FOOTER_TAG = 'Tracked live in your server';
 
 const store = new ActivityStore(config.DB_PATH);
+const modStore = new ModerationStore(config.DB_PATH);
+const nukeStore = new AntiNukeStore(config.DB_PATH);
+const recentMessages = new Map(); // AutoMod spam tracking
 
 function snapDays(value) {
   const v = Math.max(1, value || config.DEFAULT_DAYS);
@@ -211,6 +221,8 @@ function helpEmbed() {
     { name: '👥 People', value: '`/top` — most active members\n`/member @user` — one member\'s stats\n`/streaks` — active-day streaks\n`/voice_top` — voice leaderboard\n`/reactions_top` — reactions + top emojis\n`/retention` — new joiners who posted', inline: false },
     { name: '📺 Channels', value: '`/channels` — most active channels\n`/dead_channels` — quiet channels to revive or archive', inline: false },
     { name: '🔒 Mod only', value: '`/activity_scan` — backfill from channel history (run first)\n`/activity_report` — post a summary embed\n`/activity_export` — daily CSV download\n`/inactive` — members who posted nothing\n`/dashboard_export` — JSON bundle for the web dashboard', inline: false },
+    { name: '🛡️ Moderation', value: '`/warn` · `/warnings` · `/clear_warnings` — warning system\n`/kick` · `/ban` · `/unban` — remove members\n`/timeout` · `/untimeout` — timeouts\n`/purge` · `/slowmode` · `/lock` · `/unlock` — channel control\n`/modlog` — recent mod actions\nAutoMod deletes spam/invites/mention spam/caps automatically', inline: false },
+    { name: '🚨 Anti-nuke', value: '`/antinuke_status` — mode, thresholds, recent events\n`/antinuke_whitelist_add` · `/antinuke_whitelist_remove` · `/antinuke_whitelist`\n`/lockdown` · `/unlockdown` — lock/unlock all channels (admin)\n`/antinuke_test` — simulate thresholds, harms nobody\nDefault mode is **alert only** — nobody is auto-banned', inline: false },
   );
 }
 
@@ -325,6 +337,46 @@ const commands = [
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
   new SlashCommandBuilder().setName('dashboard_export').setDescription('Download a JSON bundle for the web dashboard (mod only)')
     .addIntegerOption((o) => o.setName('days').setDescription('Period in days')),
+  new SlashCommandBuilder().setName('warn').setDescription('Warn a member (mod only)')
+    .addUserOption((o) => o.setName('user').setDescription('Member to warn').setRequired(true))
+    .addStringOption((o) => o.setName('reason').setDescription('Reason for the warning').setRequired(true)),
+  new SlashCommandBuilder().setName('warnings').setDescription("List a member's warnings (mod only)")
+    .addUserOption((o) => o.setName('user').setDescription('Member to check').setRequired(true)),
+  new SlashCommandBuilder().setName('clear_warnings').setDescription('Clear all warnings for a member (mod only)')
+    .addUserOption((o) => o.setName('user').setDescription('Member to clear').setRequired(true)),
+  new SlashCommandBuilder().setName('kick').setDescription('Kick a member (Kick Members)')
+    .addUserOption((o) => o.setName('user').setDescription('Member to kick').setRequired(true))
+    .addStringOption((o) => o.setName('reason').setDescription('Reason')),
+  new SlashCommandBuilder().setName('ban').setDescription('Ban a member (Ban Members)')
+    .addUserOption((o) => o.setName('user').setDescription('Member to ban').setRequired(true))
+    .addStringOption((o) => o.setName('reason').setDescription('Reason'))
+    .addIntegerOption((o) => o.setName('delete_days').setDescription('Days of messages to delete (0-7)')),
+  new SlashCommandBuilder().setName('unban').setDescription('Unban by user ID (Ban Members)')
+    .addStringOption((o) => o.setName('user_id').setDescription('Discord user ID to unban').setRequired(true))
+    .addStringOption((o) => o.setName('reason').setDescription('Reason')),
+  new SlashCommandBuilder().setName('timeout').setDescription('Timeout a member (Moderate Members)')
+    .addUserOption((o) => o.setName('user').setDescription('Member to timeout').setRequired(true))
+    .addIntegerOption((o) => o.setName('minutes').setDescription('Timeout length in minutes (max 40320)').setRequired(true))
+    .addStringOption((o) => o.setName('reason').setDescription('Reason')),
+  new SlashCommandBuilder().setName('untimeout').setDescription("Remove a member's timeout (Moderate Members)")
+    .addUserOption((o) => o.setName('user').setDescription('Member to untimeout').setRequired(true)),
+  new SlashCommandBuilder().setName('purge').setDescription('Bulk-delete recent messages (Manage Messages, max 100)')
+    .addIntegerOption((o) => o.setName('amount').setDescription('Messages to delete (1-100)').setRequired(true)),
+  new SlashCommandBuilder().setName('slowmode').setDescription('Set channel slowmode seconds, 0 = off (Manage Channels)')
+    .addIntegerOption((o) => o.setName('seconds').setDescription('Slowmode seconds (0-21600)').setRequired(true)),
+  new SlashCommandBuilder().setName('lock').setDescription('Lock this channel for @everyone (Manage Channels)'),
+  new SlashCommandBuilder().setName('unlock').setDescription('Unlock this channel for @everyone (Manage Channels)'),
+  new SlashCommandBuilder().setName('modlog').setDescription('Recent moderation actions (mod only)')
+    .addIntegerOption((o) => o.setName('limit').setDescription('How many actions to show (max 25)')),
+  new SlashCommandBuilder().setName('antinuke_status').setDescription('Anti-nuke status, thresholds and recent events'),
+  new SlashCommandBuilder().setName('antinuke_whitelist_add').setDescription('Whitelist a trusted user from anti-nuke (admin)')
+    .addUserOption((o) => o.setName('user').setDescription('Trusted user who should never trigger anti-nuke').setRequired(true)),
+  new SlashCommandBuilder().setName('antinuke_whitelist_remove').setDescription('Remove a user from the anti-nuke whitelist (admin)')
+    .addUserOption((o) => o.setName('user').setDescription('User to remove from the whitelist').setRequired(true)),
+  new SlashCommandBuilder().setName('antinuke_whitelist').setDescription('List anti-nuke whitelisted users (admin)'),
+  new SlashCommandBuilder().setName('lockdown').setDescription('Lock ALL text channels for @everyone (Administrator)'),
+  new SlashCommandBuilder().setName('unlockdown').setDescription('Unlock all text channels after a lockdown (Administrator)'),
+  new SlashCommandBuilder().setName('antinuke_test').setDescription('Simulate anti-nuke thresholds — harms nobody (admin)'),
 ].map((c) => c.toJSON());
 
 const client = new Client({
@@ -335,11 +387,12 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildModeration,
   ],
 });
 
 client.once('ready', async () => {
-  console.log(`Logged in as ${client.user.tag} - Activity Analyzer Bot (JS) v3 ready`);
+  console.log(`Logged in as ${client.user.tag} - Activity Analyzer Bot (JS) v4 ready`);
   try {
     const rest = new REST({ version: '10' }).setToken(TOKEN);
     if (GUILD_ID) {
@@ -364,6 +417,8 @@ client.on('messageCreate', async (message) => {
     ts: message.createdAt.toISOString(),
     hasAttachment: message.attachments.size > 0,
   });
+  // AutoMod runs after tracking and can never break it.
+  try { await runAutomod(message); } catch (e) { console.error(`AutoMod error (tracking unaffected): ${e.message}`); }
 });
 
 client.on('messageReactionAdd', async (reaction, user) => {
@@ -394,9 +449,459 @@ client.on('voiceStateUpdate', (oldState, newState) => {
 client.on('guildMemberAdd', (member) => {
   store.logMemberEvent(member.guild.id, member.id, String(member.user), 'join');
 });
-client.on('guildMemberRemove', (member) => {
+client.on('guildMemberRemove', async (member) => {
   store.logMemberEvent(member.guild.id, member.id, String(member.user), 'leave');
+  // Kick detection is best-effort via audit log (no kick event exists).
+  try {
+    const actor = await auditActor(member.guild, AuditLogEvent.MemberKick, member.id);
+    if (actor && actor.id !== client.user?.id) {
+      await handleAntinuke(member.guild, 'kick', member.id, String(member.user), actor);
+    }
+  } catch (e) { console.error(`Kick detection error: ${e.message}`); }
 });
+
+// Anti-nuke destructive-action events (actor via audit log, best effort).
+client.on('channelDelete', async (channel) => {
+  if (!channel.guild) return;
+  const actor = await auditActor(channel.guild, AuditLogEvent.ChannelDelete, channel.id);
+  await handleAntinuke(channel.guild, 'channel_delete', channel.id, channel.name || '', actor);
+});
+client.on('channelCreate', async (channel) => {
+  if (!channel.guild) return;
+  const actor = await auditActor(channel.guild, AuditLogEvent.ChannelCreate, channel.id);
+  await handleAntinuke(channel.guild, 'channel_create', channel.id, channel.name || '', actor);
+});
+client.on('guildRoleDelete', async (role) => {
+  const actor = await auditActor(role.guild, AuditLogEvent.RoleDelete, role.id);
+  await handleAntinuke(role.guild, 'role_delete', role.id, role.name, actor);
+});
+client.on('guildRoleCreate', async (role) => {
+  const actor = await auditActor(role.guild, AuditLogEvent.RoleCreate, role.id);
+  await handleAntinuke(role.guild, 'role_create', role.id, role.name, actor);
+});
+client.on('guildRoleUpdate', async (oldRole, newRole) => {
+  if (oldRole.permissions.bitfield === newRole.permissions.bitfield) return;
+  const actor = await auditActor(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id);
+  await handleAntinuke(newRole.guild, 'permission_change', newRole.id, newRole.name, actor);
+});
+client.on('guildBanAdd', async (ban) => {
+  const actor = await auditActor(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id);
+  if (actor && actor.id === client.user?.id) return; // ignore our own /ban
+  await handleAntinuke(ban.guild, 'ban', ban.user.id, String(ban.user), actor);
+});
+client.on('webhookUpdate', async (channel) => {
+  if (!channel.guild) return;
+  const actor = await auditActor(channel.guild, AuditLogEvent.WebhookCreate);
+  await handleAntinuke(channel.guild, 'webhook_create', channel.id, channel.name || '', actor);
+});
+
+
+// ---------- Moderation + anti-nuke (v4, mirrors bot.py) ----------
+
+async function requirePerm(interaction, flag, label) {
+  if (interaction.memberPermissions?.has(flag)) return true;
+  await interaction.reply({
+    embeds: [emptyEmbed('🔒 Permission needed', `You need the **${label}** permission to use this command.`)],
+    ephemeral: true,
+  });
+  return false;
+}
+
+async function requireAdmin(interaction) {
+  if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+    || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return true;
+  await interaction.reply({
+    embeds: [emptyEmbed('🔒 Admins only', 'You need **Administrator** or **Manage Server** to use this command.')],
+    ephemeral: true,
+  });
+  return false;
+}
+
+function modLogChannel(guild) {
+  if (!guild) return null;
+  if (config.MOD_LOG_CHANNEL_ID) {
+    const ch = guild.channels.cache.get(config.MOD_LOG_CHANNEL_ID);
+    if (ch) return ch;
+  }
+  return guild.channels.cache.find((c) => c.name === config.MOD_LOG_CHANNEL_NAME) || null;
+}
+
+async function postModLog(guild, embed) {
+  const ch = modLogChannel(guild);
+  if (ch) await ch.send({ embeds: [embed] }).catch(() => {});
+}
+
+async function dmUser(user, embed) {
+  if (user?.send) await user.send({ embeds: [embed] }).catch(() => {});
+}
+
+function modEmbed(title, { target, moderator, reason, colour = ORANGE, extra = [] } = {}) {
+  const embed = baseEmbed(title, { colour, footerExtra: 'Moderation' });
+  const fields = [];
+  if (target) fields.push({ name: '👤 Target', value: `**${target}**`, inline: true });
+  if (moderator) fields.push({ name: '🛡️ Moderator', value: `**${moderator}**`, inline: true });
+  if (reason) fields.push({ name: '📝 Reason', value: String(reason).slice(0, 1000), inline: false });
+  for (const [name, value] of extra) fields.push({ name, value: String(value).slice(0, 1000), inline: false });
+  if (fields.length) embed.addFields(fields);
+  return embed;
+}
+
+async function finishMod(interaction, action, target, targetId, reason, title, { colour = ORANGE, extra = [], dm = true } = {}) {
+  modStore.logAction({
+    guildId: String(interaction.guildId), action, targetId: String(targetId),
+    targetName: String(target), moderatorId: String(interaction.user.id),
+    moderatorName: String(interaction.user), reason: reason || '',
+  });
+  const embed = modEmbed(title, { target, moderator: interaction.user, reason, colour, extra });
+  await postModLog(interaction.guild, embed);
+  if (dm && target?.send) await dmUser(target, embed);
+  await interaction.reply({ embeds: [embed], ephemeral: true });
+}
+
+async function runAutomod(message) {
+  if (!config.AUTOMOD_ENABLED || !message.guild) return;
+  const member = message.member;
+  const perms = member?.permissions;
+  if (perms?.has(PermissionFlagsBits.Administrator)
+    || perms?.has(PermissionFlagsBits.ManageMessages)) return;
+  const now = Date.now() / 1000;
+  const key = `${message.guild.id}:${message.author.id}`;
+  const recent = (recentMessages.get(key) || []).filter((t) => now - t <= 10);
+  recent.push(now);
+  recentMessages.set(key, recent);
+  const violations = checkMessage(message.content, recent,
+    { blockedWords: config.AUTOMOD_BLOCKED_WORDS });
+  if (!violations.length) return;
+  const kinds = violations.map((v) => v.kind).join(', ');
+  await message.delete().catch(() => {});
+  const count = modStore.warn({
+    guildId: String(message.guild.id), userId: String(message.author.id),
+    username: String(message.author), moderatorId: String(client.user?.id || 'automod'),
+    moderatorName: 'AutoMod', reason: `AutoMod: ${kinds}`,
+  });
+  modStore.logAction({
+    guildId: String(message.guild.id), action: 'automod',
+    targetId: String(message.author.id), targetName: String(message.author),
+    moderatorId: 'automod', moderatorName: 'AutoMod',
+    reason: `${kinds} (warning #${count})`,
+  });
+  const action = escalationFor(count);
+  // AutoMod only ever auto-applies timeouts, never kick/ban.
+  if ((action === 'timeout_10m' || action === 'timeout_60m') && member?.timeout) {
+    const minutes = action === 'timeout_10m' ? 10 : 60;
+    await member.timeout(minutes * 60 * 1000, `AutoMod escalation: ${kinds}`).catch(() => {});
+  }
+  const embed = baseEmbed('🤖 AutoMod action', {
+    description: `**${message.author}** — message removed (${kinds}).\nWarning **#${count}** · escalation: \`${action}\``
+      + (action === 'kick' || action === 'ban' ? '\n⚠️ Mods: review for kick/ban.' : ''),
+    colour: ORANGE, footerExtra: 'AutoMod',
+  });
+  await postModLog(message.guild, embed);
+  try {
+    const notice = await message.channel.send({
+      embeds: [baseEmbed('🤖 Message removed', {
+        description: `${message.author}, your message was removed by AutoMod (${kinds}). Warning #${count}.`,
+        colour: ORANGE, footerExtra: 'AutoMod',
+      })],
+    });
+    setTimeout(() => notice.delete().catch(() => {}), 8000);
+  } catch { /* channel may not be writable */ }
+}
+
+async function auditActor(guild, type, targetId) {
+  try {
+    const logs = await guild.fetchAuditLogs({ limit: 5, type });
+    for (const entry of logs.entries.values()) {
+      if (!targetId || String(entry.target?.id || '') === String(targetId)) return entry.executor;
+    }
+  } catch { /* no View Audit Log permission: actor stays unknown */ }
+  return null;
+}
+
+async function handleAntinuke(guild, kind, targetId = '', targetName = '', actor = null) {
+  if (!config.ANTI_NUKE_ENABLED || !guild) return;
+  try {
+    const actorId = actor ? String(actor.id) : '';
+    const actorName = actor ? String(actor) : 'unknown';
+    const result = nukeStore.recordEvent({
+      guildId: String(guild.id), actorId: actorId || 'unknown', kind,
+      targetId: String(targetId), targetName: String(targetName), actorName,
+      windowSeconds: config.ANTI_NUKE_WINDOW_SECONDS,
+      ownerId: guild.ownerId ? String(guild.ownerId) : null,
+      extraTrustedIds: config.ANTI_NUKE_TRUSTED_IDS,
+    });
+    if (!result.triggered) return;
+    const mode = config.ANTI_NUKE_ACTION;
+    let actionTaken = 'Alert only (default safe mode)';
+    const member = actor ? guild.members.cache.get(actor.id) : null;
+    if (!actor) {
+      actionTaken = 'Unknown actor — alert only, nobody punished';
+    } else if (mode === 'quarantine' && member) {
+      try {
+        const roles = member.roles.cache.filter((r) => r.name !== '@everyone');
+        if (roles.size) await member.roles.remove(roles, 'Anti-nuke quarantine');
+        await member.timeout(60 * 60 * 1000, 'Anti-nuke quarantine');
+        actionTaken = 'Quarantined: roles stripped + 1h timeout';
+      } catch (e) { actionTaken = `Quarantine failed: ${e.message}`; }
+    } else if (mode === 'ban' && member) {
+      try {
+        await member.ban({ reason: 'Anti-nuke trigger' });
+        actionTaken = 'Banned (ANTI_NUKE_ACTION=ban)';
+      } catch (e) { actionTaken = `Ban failed: ${e.message}`; }
+    }
+    const embed = baseEmbed('🚨 ANTI-NUKE TRIGGERED', {
+      description: `**${actorName}** — ${result.reason}\nTarget: **${targetName || targetId || 'unknown'}**\nAction: **${actionTaken}**`,
+      colour: RED, footerExtra: 'Anti-nuke',
+    });
+    modStore.logAction({
+      guildId: String(guild.id), action: `antinuke_${kind}`, targetId: actorId,
+      targetName: actorName, moderatorId: 'antinuke', moderatorName: 'Anti-nuke',
+      reason: `${result.reason} · ${actionTaken}`,
+    });
+    const channel = modLogChannel(guild);
+    if (channel) await channel.send({ embeds: [embed] }).catch(() => {});
+  } catch (e) {
+    console.error(`Anti-nuke handler error: ${e.message}`);
+  }
+}
+
+async function setLockdown(guild, locked) {
+  const everyone = guild.roles.everyone;
+  let changed = 0; let failed = 0;
+  for (const channel of guild.channels.cache.values()) {
+    if (!channel.isTextBased()) continue;
+    try {
+      await channel.permissionOverwrites.edit(everyone,
+        { SendMessages: locked ? false : null });
+      changed++;
+    } catch { failed++; }
+  }
+  return { changed, failed };
+}
+
+async function handleModCommand(interaction, guildId) {
+  const name = interaction.commandName;
+  const user = interaction.options.getUser?.('user');
+  const member = interaction.options.getMember?.('user');
+  const reason = interaction.options.getString?.('reason') || 'No reason given';
+
+  if (name === 'warn') {
+    if (!await requireMod(interaction)) return;
+    const count = modStore.warn({
+      guildId, userId: String(user.id), username: String(user),
+      moderatorId: String(interaction.user.id),
+      moderatorName: String(interaction.user), reason,
+    });
+    await finishMod(interaction, 'warn', user, user.id, reason, '⚠️ Warning issued',
+      { extra: [['🔢 Total warnings', `**${count}** — next escalation: \`${escalationFor(count)}\``]] });
+  } else if (name === 'warnings') {
+    if (!await requireMod(interaction)) return;
+    const rows = modStore.listWarnings(guildId, String(user.id), 20);
+    if (!rows.length) {
+      await interaction.reply({ embeds: [baseEmbed('✅ No warnings', { description: `**${user}** has a clean record.`, colour: GREEN, footerExtra: 'Moderation' })], ephemeral: true });
+      return;
+    }
+    const lines = rows.map((r, i) => `**${i + 1}.** ${r.reason || 'No reason'} — by ${r.moderator_name} · ${r.ts.slice(0, 10)}`);
+    await interaction.reply({
+      embeds: [baseEmbed(`⚠️ Warnings — ${user}`, {
+        description: `**${rows.length}** warning(s) · escalation: \`${escalationFor(rows.length)}\`\n\n${lines.join('\n')}`.slice(0, 3800),
+        colour: ORANGE, footerExtra: 'Moderation',
+      })], ephemeral: true,
+    });
+  } else if (name === 'clear_warnings') {
+    if (!await requireMod(interaction)) return;
+    const removed = modStore.clearWarnings(guildId, String(user.id));
+    await finishMod(interaction, 'clear_warnings', user, user.id, '', '🧹 Warnings cleared',
+      { colour: GREEN, extra: [['Removed', `**${removed}** warning(s)`]], dm: false });
+  } else if (name === 'kick') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.KickMembers, 'Kick Members')) return;
+    const embed = modEmbed('👢 Member kicked', { target: user, moderator: interaction.user, reason, colour: RED });
+    await dmUser(user, embed);
+    try { await member.kick(reason); } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Kick failed', `Could not kick **${user}**: ${e.message}`)], ephemeral: true });
+      return;
+    }
+    modStore.logAction({ guildId, action: 'kick', targetId: String(user.id), targetName: String(user), moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason });
+    await postModLog(interaction.guild, embed);
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  } else if (name === 'ban') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.BanMembers, 'Ban Members')) return;
+    const deleteDays = Math.max(0, Math.min(interaction.options.getInteger('delete_days') ?? 0, 7));
+    const embed = modEmbed('🔨 Member banned', { target: user, moderator: interaction.user, reason, colour: RED, extra: [['🗑️ Message history deleted', `**${deleteDays}** day(s)`]] });
+    await dmUser(user, embed);
+    try { await member.ban({ reason, deleteMessageSeconds: deleteDays * 86400 }); } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Ban failed', `Could not ban **${user}**: ${e.message}`)], ephemeral: true });
+      return;
+    }
+    modStore.logAction({ guildId, action: 'ban', targetId: String(user.id), targetName: String(user), moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason });
+    await postModLog(interaction.guild, embed);
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  } else if (name === 'unban') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.BanMembers, 'Ban Members')) return;
+    const userId = interaction.options.getString('user_id');
+    try {
+      const bannedUser = await client.users.fetch(userId);
+      await interaction.guild.members.unban(bannedUser, reason);
+      await finishMod(interaction, 'unban', bannedUser, bannedUser.id, reason, '🔓 Member unbanned', { colour: GREEN, dm: false });
+    } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Unban failed', `Could not unban \`${userId}\`: ${e.message}`)], ephemeral: true });
+    }
+  } else if (name === 'timeout') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.ModerateMembers, 'Moderate Members')) return;
+    const minutes = Math.max(1, Math.min(interaction.options.getInteger('minutes') ?? 10, 40320));
+    try { await member.timeout(minutes * 60 * 1000, reason); } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Timeout failed', `Could not timeout **${user}**: ${e.message}`)], ephemeral: true });
+      return;
+    }
+    await finishMod(interaction, 'timeout', user, user.id, reason, '⏳ Member timed out',
+      { extra: [['Duration', `**${minutes}** minute(s)`]] });
+  } else if (name === 'untimeout') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.ModerateMembers, 'Moderate Members')) return;
+    try { await member.timeout(null); } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Untimeout failed', `Could not untimeout **${user}**: ${e.message}`)], ephemeral: true });
+      return;
+    }
+    await finishMod(interaction, 'untimeout', user, user.id, '', '✅ Timeout removed', { colour: GREEN });
+  } else if (name === 'purge') {
+    if (!await requireMod(interaction)) return;
+    const amount = Math.max(1, Math.min(interaction.options.getInteger('amount') ?? 10, 100));
+    await interaction.deferReply({ ephemeral: true });
+    try {
+      const deleted = await interaction.channel.bulkDelete(amount, true);
+      modStore.logAction({ guildId, action: 'purge', targetId: String(interaction.channelId), targetName: `#${interaction.channel.name || 'channel'}`, moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason: `${deleted.size} messages` });
+      const embed = baseEmbed('🧹 Messages purged', { description: `Deleted **${deleted.size}** message(s) in <#${interaction.channelId}>.`, colour: GREEN, footerExtra: 'Moderation' });
+      await postModLog(interaction.guild, embed);
+      await interaction.followUp({ embeds: [embed], ephemeral: true });
+    } catch (e) {
+      await interaction.followUp({ embeds: [emptyEmbed('⚠️ Purge failed', e.message)], ephemeral: true });
+    }
+  } else if (name === 'slowmode') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.ManageChannels, 'Manage Channels')) return;
+    const seconds = Math.max(0, Math.min(interaction.options.getInteger('seconds') ?? 0, 21600));
+    try { await interaction.channel.setRateLimitPerUser(seconds); } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed('⚠️ Slowmode failed', e.message)], ephemeral: true });
+      return;
+    }
+    await finishMod(interaction, 'slowmode', interaction.channel, interaction.channelId, `${seconds}s`, '🐌 Slowmode updated',
+      { colour: BLURPLE, dm: false, extra: [['Slowmode', seconds ? `**${seconds}** second(s)` : '**Off**']] });
+  } else if (name === 'lock' || name === 'unlock') {
+    if (!await requirePerm(interaction, PermissionFlagsBits.ManageChannels, 'Manage Channels')) return;
+    const locked = name === 'lock';
+    try {
+      await interaction.channel.permissionOverwrites.edit(
+        interaction.guild.roles.everyone, { SendMessages: locked ? false : null });
+    } catch (e) {
+      await interaction.reply({ embeds: [emptyEmbed(`⚠️ ${locked ? 'Lock' : 'Unlock'} failed`, e.message)], ephemeral: true });
+      return;
+    }
+    await finishMod(interaction, name, interaction.channel, interaction.channelId, '',
+      locked ? '🔒 Channel locked' : '🔓 Channel unlocked',
+      { colour: locked ? RED : GREEN, dm: false });
+  } else if (name === 'modlog') {
+    if (!await requireMod(interaction)) return;
+    const limit = Math.max(1, Math.min(interaction.options.getInteger('limit') ?? 15, 25));
+    const rows = modStore.listModActions(guildId, limit);
+    if (!rows.length) {
+      await interaction.reply({ embeds: [baseEmbed('📋 Mod log', { description: 'No moderation actions logged yet.', footerExtra: 'Moderation' })], ephemeral: true });
+      return;
+    }
+    const icons = { warn: '⚠️', kick: '👢', ban: '🔨', unban: '🔓', timeout: '⏳', untimeout: '✅', purge: '🧹', automod: '🤖', lock: '🔒', unlock: '🔓', lockdown: '🚨', unlockdown: '✅' };
+    const lines = rows.map((r) => `${icons[r.action] || '•'} **${r.action}** — ${r.target_name || r.target_id} by ${r.moderator_name}${r.reason ? ` · ${r.reason}` : ''} · ${r.ts.slice(0, 10)}`);
+    await interaction.reply({
+      embeds: [baseEmbed('📋 Mod log — recent actions', { description: lines.join('\n').slice(0, 3800), footerExtra: 'Moderation' })],
+      ephemeral: true,
+    });
+  } else if (name === 'antinuke_status') {
+    const whitelist = nukeStore.whitelistList(guildId);
+    const recent = nukeStore.recentEvents(guildId, 5);
+    const embed = baseEmbed('🛡️ Anti-nuke status', {
+      description: `**${config.ANTI_NUKE_ENABLED ? 'Enabled' : 'Disabled'}** · action mode: \`${config.ANTI_NUKE_ACTION}\``
+        + (config.ANTI_NUKE_ACTION === 'alert' ? ' (alert only — nobody is auto-punished)' : '')
+        + `\nWindow: **${config.ANTI_NUKE_WINDOW_SECONDS}s** · whitelisted: **${whitelist.length}** + ${config.ANTI_NUKE_TRUSTED_IDS.length} trusted ID(s) in config`,
+      colour: config.ANTI_NUKE_ENABLED ? GREEN : RED, footerExtra: 'Anti-nuke',
+    }).addFields({
+      name: '🎚️ Thresholds (events per window)',
+      value: Object.entries(DEFAULT_THRESHOLDS).map(([k, v]) => `\`${k}\` — **${v}**`).join('\n'),
+      inline: false,
+    });
+    if (recent.length) {
+      embed.addFields({
+        name: '🕒 Recent events',
+        value: recent.map((e) => `${e.triggered ? '🚨' : '•'} \`${e.kind}\` by ${e.actor_name || e.actor_id || 'unknown'} · ${e.ts.slice(0, 16).replace('T', ' ')}`).join('\n').slice(0, 1000),
+        inline: false,
+      });
+    }
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  } else if (name === 'antinuke_whitelist_add') {
+    if (!await requireAdmin(interaction)) return;
+    nukeStore.whitelistAdd(guildId, String(user.id), String(user), String(interaction.user.id));
+    modStore.logAction({ guildId, action: 'antinuke_whitelist_add', targetId: String(user.id), targetName: String(user), moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason: '' });
+    const embed = baseEmbed('🛡️ Whitelisted', { description: `**${user}** will never trigger anti-nuke.`, colour: GREEN, footerExtra: 'Anti-nuke' });
+    await postModLog(interaction.guild, embed);
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  } else if (name === 'antinuke_whitelist_remove') {
+    if (!await requireAdmin(interaction)) return;
+    const removed = nukeStore.whitelistRemove(guildId, String(user.id));
+    modStore.logAction({ guildId, action: 'antinuke_whitelist_remove', targetId: String(user.id), targetName: String(user), moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason: '' });
+    await interaction.reply({
+      embeds: [baseEmbed('🛡️ Whitelist updated', {
+        description: `**${user}** ${removed ? 'removed from' : 'was not on'} the anti-nuke whitelist.`,
+        colour: removed ? ORANGE : BLURPLE, footerExtra: 'Anti-nuke',
+      })], ephemeral: true,
+    });
+  } else if (name === 'antinuke_whitelist') {
+    if (!await requireAdmin(interaction)) return;
+    const rows = nukeStore.whitelistList(guildId);
+    const lines = rows.map((r) => `• **${r.username || r.user_id}** (\`${r.user_id}\`)`)
+      .concat(config.ANTI_NUKE_TRUSTED_IDS.map((uid) => `• \`${uid}\` (trusted ID in config)`));
+    await interaction.reply({
+      embeds: [baseEmbed('🛡️ Anti-nuke whitelist', {
+        description: lines.length ? lines.join('\n')
+          : 'Nobody is whitelisted yet. The server owner is always exempt. Add trusted admins with `/antinuke_whitelist_add`.',
+        footerExtra: 'Anti-nuke',
+      })], ephemeral: true,
+    });
+  } else if (name === 'lockdown' || name === 'unlockdown') {
+    if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+      await interaction.reply({ embeds: [emptyEmbed('🔒 Administrators only', 'You need **Administrator** to use lockdown.')], ephemeral: true });
+      return;
+    }
+    const locked = name === 'lockdown';
+    await interaction.deferReply({ ephemeral: true });
+    const { changed, failed } = await setLockdown(interaction.guild, locked);
+    modStore.logAction({ guildId, action: name, targetId: '', targetName: 'all channels', moderatorId: String(interaction.user.id), moderatorName: String(interaction.user), reason: `${changed} ${locked ? 'locked' : 'unlocked'}, ${failed} failed` });
+    const embed = baseEmbed(locked ? '🚨 Server lockdown' : '✅ Lockdown lifted', {
+      description: `${locked ? 'Locked' : 'Unlocked'} **${changed}** text channel(s) for @everyone`
+        + (failed ? ` · ${failed} could not be changed` : '')
+        + (locked ? '.\nRun `/unlockdown` to restore.' : '.'),
+      colour: locked ? RED : GREEN, footerExtra: 'Anti-nuke',
+    });
+    await postModLog(interaction.guild, embed);
+    await interaction.followUp({ embeds: [embed], ephemeral: true });
+  } else if (name === 'antinuke_test') {
+    if (!await requireAdmin(interaction)) return;
+    const lines = Object.keys(DEFAULT_THRESHOLDS).map((kind) => {
+      const result = nukeStore.evaluate({
+        guildId, actorId: String(interaction.user.id), kind,
+        windowSeconds: config.ANTI_NUKE_WINDOW_SECONDS,
+        whitelist: config.ANTI_NUKE_TRUSTED_IDS,
+        ownerId: interaction.guild?.ownerId ? String(interaction.guild.ownerId) : null,
+      });
+      return `\`${kind}\` — threshold **${result.threshold}**/${config.ANTI_NUKE_WINDOW_SECONDS}s · you are at **${result.count - 1}** recent event(s)${result.exempt ? ' · **exempt**' : ''}`;
+    });
+    await interaction.reply({
+      embeds: [baseEmbed('🧪 Anti-nuke test (simulation only)', {
+        description: 'Nothing was deleted, kicked or banned. One more event of a kind triggers when its count reaches the threshold:\n\n'
+          + lines.join('\n')
+          + `\n\nAction mode: \`${config.ANTI_NUKE_ACTION}\``
+          + (config.ANTI_NUKE_ACTION === 'alert'
+            ? ' — alert embed only, nobody is auto-punished.'
+            : ' — this mode WILL punish a non-exempt actor. Test on a test server first.'),
+        colour: BLURPLE, footerExtra: 'Anti-nuke',
+      })], ephemeral: true,
+    });
+  }
+}
 
 async function requireMod(interaction) {
   if (interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)) return true;
@@ -636,6 +1141,10 @@ client.on('interactionCreate', async (interaction) => {
         name: `${label} (${hint})`, value: `\`${pctBar(pct)}\` **${fmt(count)}** · ${pct}%`, inline: false,
       })));
       await interaction.reply({ embeds: [embed] });
+    } else if (['warn', 'warnings', 'clear_warnings', 'kick', 'ban', 'unban', 'timeout', 'untimeout', 'purge', 'slowmode', 'lock', 'unlock', 'modlog',
+      'antinuke_status', 'antinuke_whitelist_add', 'antinuke_whitelist_remove', 'antinuke_whitelist',
+      'lockdown', 'unlockdown', 'antinuke_test'].includes(interaction.commandName)) {
+      await handleModCommand(interaction, guildId);
     } else if (interaction.commandName === 'dashboard_export') {
       if (!await requireMod(interaction)) return;
       const bundle = store.getDashboardBundle(guildId, days, totalMembers);

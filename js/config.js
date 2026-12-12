@@ -9,6 +9,15 @@ function intEnv(name, fallback) {
   return Number.isFinite(v) ? v : fallback;
 }
 
+function boolEnv(name, fallback = true) {
+  const v = (process.env[name] ?? (fallback ? 'true' : 'false')).trim().toLowerCase();
+  return ['1', 'true', 'yes', 'on'].includes(v);
+}
+
+function listEnv(name) {
+  return (process.env[name] || '').split(',').map((x) => x.trim()).filter(Boolean);
+}
+
 module.exports = {
   // Required: paste your bot token in .env. Never share it or commit .env.
   DISCORD_TOKEN: process.env.DISCORD_TOKEN || '',
@@ -21,4 +30,17 @@ module.exports = {
   REPORT_CHANNEL_NAME: process.env.REPORT_CHANNEL_NAME || 'general',
   REPORT_CHANNEL_ID: (process.env.REPORT_CHANNEL_ID || '').trim() || null,
   LEADERBOARD_SIZE: intEnv('LEADERBOARD_SIZE', 10),
+
+  // Moderation + anti-nuke (v4, safe defaults)
+  MOD_LOG_CHANNEL_NAME: process.env.MOD_LOG_CHANNEL_NAME || 'mod-log',
+  MOD_LOG_CHANNEL_ID: (process.env.MOD_LOG_CHANNEL_ID || '').trim() || null,
+  AUTOMOD_ENABLED: boolEnv('AUTOMOD_ENABLED', true),
+  AUTOMOD_BLOCKED_WORDS: listEnv('AUTOMOD_BLOCKED_WORDS'),
+  ANTI_NUKE_ENABLED: boolEnv('ANTI_NUKE_ENABLED', true),
+  // alert (default, safe) | quarantine | ban — anything else becomes alert
+  ANTI_NUKE_ACTION: ['alert', 'quarantine', 'ban'].includes(
+    (process.env.ANTI_NUKE_ACTION || 'alert').trim().toLowerCase())
+    ? (process.env.ANTI_NUKE_ACTION || 'alert').trim().toLowerCase() : 'alert',
+  ANTI_NUKE_WINDOW_SECONDS: intEnv('ANTI_NUKE_WINDOW_SECONDS', 60),
+  ANTI_NUKE_TRUSTED_IDS: listEnv('ANTI_NUKE_TRUSTED_IDS'),
 };
