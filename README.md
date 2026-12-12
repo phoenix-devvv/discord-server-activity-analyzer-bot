@@ -8,6 +8,15 @@ It tracks live, in local SQLite (`server_activity.db`):
 
 This is the bot version of the web dashboard (Discord Server Activity Analyzer). The dashboard is for deep dives with charts and uploads; this bot is for quick answers inside Discord.
 
+## Two languages — pick one
+
+This repo has the same bot in **Python and JavaScript**. Run one, not both at the same time with the same token.
+
+- **Python (this folder):** `bot.py` + `activity.py`, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py`
+- **JavaScript (`js/`):** `js/bot.js` + `js/activity.js`, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js`
+
+Both track the same events in the same SQLite tables and have the same 8 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+
 ## Commands
 
 | Command | Who | What it shows |
