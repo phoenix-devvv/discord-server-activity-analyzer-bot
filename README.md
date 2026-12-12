@@ -1,6 +1,6 @@
-# Universal Bot — v5
+# Universal Bot — v6
 
-**One bot for any server.** Activity Analytics + Moderation + AutoMod + Anti-Nuke + Welcome/Goodbye + Leveling + Utility + Polls/Suggestions/AFK/Reminders + Fun — **62 commands**, all as designed embeds.
+**One bot for any server.** Activity Analytics + Moderation + AutoMod + Anti-Nuke + Welcome/Goodbye + Leveling + Tickets + Giveaways + Roles + Economy/Shop/Profile + Starboard/Birthdays/Temp Voice/Invites + Games + Tools + Dashboard/Setup — **150 selectable slash actions** (78 top-level commands, under Discord's 100 cap), all as designed embeds.
 
 > The repo name stays `discord-server-activity-analyzer-bot` (that is where it started); the bot itself is now the **Universal Bot**. The web dashboard (Discord Server Activity Analyzer) is still the deep-dive companion for charts and uploads; this bot does everything live inside Discord.
 
@@ -14,10 +14,10 @@ This is the bot version of the web dashboard (Discord Server Activity Analyzer).
 
 This repo has the same bot in **Python and JavaScript**. Run one, not both at the same time with the same token.
 
-- **Python (this folder):** `bot.py` + modules, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py && python3 test_moderation.py && python3 test_universal.py`
-- **JavaScript (`js/`):** `js/bot.js` + modules, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js && node js/test_moderation.js && node js/test_universal.js`
+- **Python (this folder):** `bot.py` + modules, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py && python3 test_moderation.py && python3 test_universal.py && python3 test_v6_phase1.py && python3 test_v6_phase2.py && python3 test_v6_phase3.py && python3 test_v6_phase4.py && python3 test_v6_phase5.py && python3 test_v6_phase6.py`
+- **JavaScript (`js/`):** `js/bot.js` + modules, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `cd js && npm test` (all 9 JS test files)
 
-Both track the same events in the same SQLite tables and have the same 62 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+Both track the same events in the same SQLite tables and have the same 150 selectable slash actions (78 top-level), so they give the same numbers. See `js/README.md` for the JS setup.
 
 ## Modules
 
@@ -31,6 +31,23 @@ Both track the same events in the same SQLite tables and have the same 62 comman
 | 🧰 Utility | `/ping`, `/serverinfo`, `/userinfo`, `/avatar`, `/botinfo` |
 | 🗳️ Community | Button polls, suggestions with 👍/👎, AFK status, reminders |
 | 🎲 Fun | `/eightball`, `/coinflip`, `/roll 2d6` |
+| 🎫 Tickets / Giveaways / Roles (v6) | `/ticket`, `/giveaway`, `/roles` subcommand groups |
+| 🪙 Economy / Shop / Profile (v6) | `/economy`, `/shop`, `/profile` — fun coins, achievements |
+| 🌟 Community (v6) | `/starboard`, `/birthday`, `/tempvoice`, `/invites` |
+| 🕹️ Games (v6) | `/game` trivia, hangman, guess, rps, slots, stats |
+| 🧰 Tools / AutoMod / Rewards (v6) | `/tools`, `/automod`, `/rewards` |
+| 📊 Dashboard / Setup (v6) | `/dashboard`, `/setup`, searchable `/help query:` |
+
+## New in v6 — 88 subcommands in 16 groups
+
+- **Phase 1:** `/ticket setup/panel/open/claim/close/add/remove/list/transcript`, `/giveaway create/enter/end/reroll/cancel/list`, `/roles create/add/remove/list/post/delete`
+- **Phase 2:** `/economy balance/daily/work/deposit/withdraw/transfer/leaderboard`, `/shop list/add/remove/buy/inventory`, `/profile view/bio/color/achievements`
+- **Phase 3:** `/starboard setup/config/top`, `/birthday setup/set/remove/list/upcoming`, `/tempvoice setup/name/limit/lock/unlock/claim`, `/invites view/leaderboard/reset`
+- **Phase 4:** `/game rps/slots/trivia/guess_start/guess/hangman/hangman_guess/stats/leaderboard/joke/fact`
+- **Phase 5:** `/tools calc/timestamp/color/choose/todo_add/todo_list/todo_done/todo_remove`, `/automod config/set/word_add/word_remove/word_list/exempt_role`, `/rewards add/remove/list/check`
+- **Phase 6:** `/dashboard summary/export`, `/setup check/apply/guide`, searchable `/help query:<word>`
+
+Honest count: 62 v5 top-level + 88 v6 subcommands = **150 selectable actions**; **78 top-level** total. Economy/game points are server fun only, no real money or coin gambling. Test on a private test server first, especially tickets, temp voice and `/setup apply`.
 
 ## Bot UI (v3)
 
@@ -44,7 +61,7 @@ Every reply is a designed embed — shared **Universal Bot** author, period/page
 
 | Command | Who | What it shows |
 |---|---|---|
-| `/help` | Everyone | Grouped list of all 62 commands |
+| `/help [query]` | Everyone | Grouped/searchable list of all 150 actions |
 | `/activity [days]` | Everyone | Overview: messages, active members, voice minutes, reactions, joins/leaves, net growth, top channel/member, with % change vs previous period |
 | `/top [days] [limit]` | Everyone | Most active members, with share % |
 | `/channels [days]` | Everyone | Most active channels |

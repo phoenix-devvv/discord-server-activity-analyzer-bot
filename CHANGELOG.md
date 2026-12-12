@@ -1,5 +1,17 @@
 # Changelog
 
+## v6 — Universal Bot mega upgrade: 150 actions (2026-12-12)
+
+88 new subcommands in 16 groups in both Python (repo root) and JavaScript (`js/`, package 6.0.0). **150 selectable slash actions, 78 top-level** (under Discord's 100 cap). New modules `v6_phase1.py`–`v6_phase6.py` and `js/v6_phase1.js`–`js/v6_phase6.js`, with matching tests. All 9 Python + 9 JavaScript test files pass; secret scan clean. No live Discord test yet — test on a private test server first.
+
+- **Phase 1:** tickets (private channels, panel/claim/close buttons, transcripts), giveaways (auto-end, reroll), button/reaction roles with hierarchy checks.
+- **Phase 2:** economy (daily streaks, jobs, wallet/bank, transfers), shop/inventory with optional role grants, profiles and 7 achievements. Fun coins only.
+- **Phase 3:** starboard, birthdays, join-to-create temporary voice, invite tracker.
+- **Phase 4:** games — rps, slots, button trivia, guess, hangman, stats/leaderboard, joke/fact. Points separate from coins, no gambling.
+- **Phase 5:** tools (safe calculator, timestamps, colour, choose, todos), per-guild AutoMod configuration driving enforcement, level-reward roles.
+- **Phase 6:** dashboard summary/export with `universal_bot` section, setup checklist + safe `/setup apply` (creates only missing channels, deletes nothing), searchable `/help`.
+- Needs intents: Server Members, Message Content, Voice States. Permissions include Manage Channels/Roles/Server and Move Members for the relevant modules; bot role must sit above panel/reward/shop roles.
+
 ## v5 — Universal Bot: welcome/goodbye, leveling, utility, community, fun (2026-12-12)
 
 Rebrand to **Universal Bot** (repo name unchanged): one bot for any server. 22 new commands in both Python (repo root) and JavaScript (`js/`). **62 commands total.** New modules `welcome.py`/`js/welcome.js` and `universal.py`/`js/universal.js`; new SQLite tables (guild_settings, xp, afk, reminders) in the same DB file — no migration, existing activity/moderation history keeps working. Activity, moderation and anti-nuke logic and test numbers unchanged.
