@@ -54,3 +54,23 @@ if ANTI_NUKE_ACTION not in ("alert", "quarantine", "ban"):
 ANTI_NUKE_WINDOW_SECONDS = int(os.getenv("ANTI_NUKE_WINDOW_SECONDS", "60"))
 # Extra trusted user IDs that never trigger anti-nuke (comma list).
 ANTI_NUKE_TRUSTED_IDS = _list_env("ANTI_NUKE_TRUSTED_IDS")
+
+# ---------- Universal Bot (v5): welcome/goodbye, leveling, community ----------
+# Per-guild /set_welcome etc. overrides these .env defaults.
+
+WELCOME_CHANNEL_NAME = os.getenv("WELCOME_CHANNEL_NAME", "welcome")
+GOODBYE_CHANNEL_NAME = os.getenv("GOODBYE_CHANNEL_NAME", "goodbye")
+WELCOME_MESSAGE = os.getenv(
+    "WELCOME_MESSAGE",
+    "Welcome {user} to {server}! You are member #{member_count} 🎉")
+GOODBYE_MESSAGE = os.getenv(
+    "GOODBYE_MESSAGE",
+    "{username} left {server}. We are now {member_count} members.")
+WELCOME_COLOR = os.getenv("WELCOME_COLOR", "#5865F2")
+GOODBYE_COLOR = os.getenv("GOODBYE_COLOR", "#99AAB5")
+WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "").strip() or None
+DM_WELCOME = _bool_env("DM_WELCOME", False)
+AUTOROLE_ID = os.getenv("AUTOROLE_ID", "").strip() or None
+SUGGESTIONS_CHANNEL_NAME = os.getenv("SUGGESTIONS_CHANNEL_NAME", "suggestions")
+LEVELING_ENABLED = _bool_env("LEVELING_ENABLED", True)
+XP_COOLDOWN_SECONDS = int(os.getenv("XP_COOLDOWN_SECONDS", "60"))

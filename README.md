@@ -1,6 +1,8 @@
-# Discord Server Activity Analyzer Bot — v4
+# Universal Bot — v5
 
-A standalone Discord bot that lives in your server and answers activity questions in Discord — no uploaded export needed.
+**One bot for any server.** Activity Analytics + Moderation + AutoMod + Anti-Nuke + Welcome/Goodbye + Leveling + Utility + Polls/Suggestions/AFK/Reminders + Fun — **62 commands**, all as designed embeds.
+
+> The repo name stays `discord-server-activity-analyzer-bot` (that is where it started); the bot itself is now the **Universal Bot**. The web dashboard (Discord Server Activity Analyzer) is still the deep-dive companion for charts and uploads; this bot does everything live inside Discord.
 
 It tracks live, in local SQLite (`server_activity.db`):
 - every message: who, which channel, when
@@ -12,24 +14,37 @@ This is the bot version of the web dashboard (Discord Server Activity Analyzer).
 
 This repo has the same bot in **Python and JavaScript**. Run one, not both at the same time with the same token.
 
-- **Python (this folder):** `bot.py` + `activity.py`, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py && python3 test_moderation.py`
-- **JavaScript (`js/`):** `js/bot.js` + `js/activity.js`, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js && node js/test_moderation.js`
+- **Python (this folder):** `bot.py` + modules, discord.py. Run `./run.sh` / `run.bat`, or `python bot.py`. Test: `python3 test_activity.py && python3 test_moderation.py && python3 test_universal.py`
+- **JavaScript (`js/`):** `js/bot.js` + modules, discord.js v14, Node 22.5+. Run `cd js && ./run.sh` / `run.bat`, or `npm install && node bot.js`. Test: `node js/test_activity.js && node js/test_moderation.js && node js/test_universal.js`
 
-Both track the same events in the same SQLite tables and have the same 40 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+Both track the same events in the same SQLite tables and have the same 62 commands, so they give the same numbers. See `js/README.md` for the JS setup.
+
+## Modules
+
+| Module | What it does |
+|---|---|
+| 📊 Activity Analytics | `/activity`, health score, trends, heatmap, streaks, segments, dashboard export |
+| 🛡️ Moderation + AutoMod | Warn/kick/ban/timeout/purge/lock + automatic spam/invite/caps filtering |
+| 🚨 Anti-Nuke | Watches destructive actions, alerts (alert-only by default), lockdown |
+| 👋 Welcome / Goodbye | Join/leave embeds with avatar, member #, templates, autorole, optional DM |
+| ⭐ Leveling | XP per message (15–25, 60s cooldown), levels, `/rank`, leaderboard |
+| 🧰 Utility | `/ping`, `/serverinfo`, `/userinfo`, `/avatar`, `/botinfo` |
+| 🗳️ Community | Button polls, suggestions with 👍/👎, AFK status, reminders |
+| 🎲 Fun | `/eightball`, `/coinflip`, `/roll 2d6` |
 
 ## Bot UI (v3)
 
-Every reply is a designed embed — shared **Activity Analyzer** author, period/page footer, timestamp, blurple colour (green/orange/red where status matters), progress bars, medal badges and sparklines. No more plain-text walls.
+Every reply is a designed embed — shared **Universal Bot** author, period/page footer, timestamp, blurple colour (green/orange/red where status matters), progress bars, medal badges and sparklines. No more plain-text walls.
 
 - **Period buttons:** `/activity`, `/health` and `/trend` have **7d / 14d / 30d / 90d** buttons under the embed. The active period is highlighted and disabled; tapping another period re-renders the same embed in place.
 - **Pagination:** `/top`, `/channels`, `/streaks`, `/voice_top`, `/reactions_top` and `/dead_channels` are ranked embeds (10 per page, bars + share %) with **◀ Prev / Page x of y / Next ▶** buttons.
-- **`/help`** lists every command grouped: Overview, People, Channels, Mod only, Moderation, Anti-nuke.
+- **`/help`** lists all 62 commands grouped: Overview, People, Channels, Mod only, Moderation, Anti-nuke, Welcome & goodbye, Leveling, Utility, Community, Fun.
 
 ## Commands
 
 | Command | Who | What it shows |
 |---|---|---|
-| `/help` | Everyone | Grouped list of all 40 commands |
+| `/help` | Everyone | Grouped list of all 62 commands |
 | `/activity [days]` | Everyone | Overview: messages, active members, voice minutes, reactions, joins/leaves, net growth, top channel/member, with % change vs previous period |
 | `/top [days] [limit]` | Everyone | Most active members, with share % |
 | `/channels [days]` | Everyone | Most active channels |
@@ -87,6 +102,49 @@ Watches channel/role delete+create, bans, kicks, webhook creation and permission
 
 Actor identification uses the audit log (best effort): it needs the bot to have **View Audit Log**, and Discord has no kick event, so kicks are detected by checking the audit log when a member leaves. A voluntary leave has no kick entry. **Test moderation/anti-nuke on a test server first — do not test destructive actions on your real 800-member server.**
 
+### Welcome & goodbye (v5)
+
+When a member joins, a **welcome embed** posts automatically: their avatar, a mention, their member number (`You are the 801st member`), account age and join date. When they leave, a **goodbye embed** posts with the new member count and how long they were in the server.
+
+| Command | Who | What it does |
+|---|---|---|
+| `/set_welcome <channel> [message] [color] [image_url]` | Manage Server | Set welcome channel, template, hex colour, banner image |
+| `/set_goodbye <channel> [message] [color]` | Manage Server | Set goodbye channel, template, colour |
+| `/welcome_test` / `/goodbye_test` | Manage Server | Preview the embed for yourself (ephemeral) |
+| `/autorole [role]` | Manage Server | Role given automatically on join; omit the role to clear |
+| `/welcome_config` | Manage Server | Show the current welcome/goodbye/autorole setup |
+| `/set_levelup [channel]` | Manage Server | Where level-up embeds post; omit to use the message channel |
+| `/set_suggestions <channel>` | Manage Server | Where `/suggest` posts |
+
+**Setup in 2 minutes:**
+1. Create channels named **`#welcome`** and **`#goodbye`** (the defaults — or point `/set_welcome` / `/set_goodbye` at any channel).
+2. Run `/welcome_test` to preview, then `/set_welcome channel:#welcome` to customise.
+3. Optional: `/autorole role:@Member` so new joiners get a role instantly. The bot needs **Manage Roles** and its role must sit **above** the autorole in Server Settings > Roles, or Discord blocks it.
+4. Welcome/goodbye need the **Server Members intent** (already required for tracking) — without it Discord never tells the bot someone joined.
+
+**Message templates** support placeholders: `{user}` (mention), `{username}`, `{server}`, `{member_count}`. Defaults:
+- Welcome: `Welcome {user} to {server}! You are member #{member_count} 🎉`
+- Goodbye: `{username} left {server}. We are now {member_count} members.`
+
+Per-guild `/set_*` settings override the `.env` defaults (`WELCOME_CHANNEL_NAME`, `WELCOME_MESSAGE`, `WELCOME_COLOR`, `WELCOME_IMAGE_URL`, `DM_WELCOME`, `AUTOROLE_ID`, …). Set `DM_WELCOME=true` to also DM the welcome embed to new members. Goodbye only posts if a goodbye channel is configured/found — servers that never set one up are not spammed.
+
+### Leveling, utility, community, fun (v5)
+
+| Command | Who | What it does |
+|---|---|---|
+| `/rank [user]` | Everyone | Level, total XP, progress bar to next level, rank # |
+| `/levels_top` | Everyone | XP leaderboard (top 10) |
+| `/ping` / `/serverinfo` / `/userinfo [user]` / `/avatar [user]` / `/botinfo` | Everyone | Latency, server/member info, full-size avatar, bot version/uptime |
+| `/poll <question> [options]` | Everyone | Button poll, comma-separated options (max 5, default Yes/No), one vote per member, live counts + % |
+| `/suggest <text>` | Everyone | Suggestion embed in the suggestions channel with 👍/👎 reactions |
+| `/afk [reason]` | Everyone | Toggle AFK; mentioning you shows your reason + since when; speaking clears it |
+| `/remind <minutes> <text>` | Everyone | Reminder ping in this channel when due (1 min – 30 days) |
+| `/eightball <question>` / `/coinflip` / `/roll [2d6]` | Everyone | Fun commands; dice like `2d6`, `d20`, `3d8` (1–20 dice, 2–1000 sides) |
+
+**Leveling:** 15–25 XP per message, at most once per 60s (`XP_COOLDOWN_SECONDS`), never for bots or AutoMod-removed messages. Level curve: `level = floor(sqrt(xp / 100))` — level 1 at 100 XP, level 2 at 400, level 10 at 10,000. Level-up embeds post in the `/set_levelup` channel or the message channel. Disable with `LEVELING_ENABLED=false`.
+
+**Notes:** poll votes are kept in memory — after a bot restart, old poll buttons stop working (start a new `/poll`). Reminders only fire while the bot is online; overdue reminders fire on the next start.
+
 `days` is 7, 14, 30 or 90 — anything else snaps to the nearest one. Default is 30.
 
 ## Setup — 15 minutes
@@ -95,7 +153,7 @@ Actor identification uses the audit log (best effort): it needs the bot to have 
 1. Go to https://discord.com/developers/applications > New Application
 2. Bot > Reset Token, copy it. **Never share it, never paste it in chat, never commit it.**
 3. Bot > Privileged Gateway Intents: turn ON **Message Content Intent**, **Server Members Intent**, and **Voice States Intent**
-4. OAuth2 > URL Generator: check `bot` + `applications.commands`. Bot Permissions: Send Messages, Read Message History, View Channels, Connect (voice), plus for moderation/anti-nuke: **View Audit Log, Ban Members, Kick Members, Moderate Members, Manage Messages, Manage Channels, Manage Roles**. Put the bot's role above the roles it must moderate, or Discord will block kick/ban/timeout/role-strip.
+4. OAuth2 > URL Generator: check `bot` + `applications.commands`. Bot Permissions: Send Messages, Read Message History, View Channels, Connect (voice), plus for moderation/anti-nuke/autorole: **View Audit Log, Ban Members, Kick Members, Moderate Members, Manage Messages, Manage Channels, Manage Roles**. Put the bot's role above the roles it must moderate and above the autorole, or Discord will block kick/ban/timeout/role-strip/autorole.
 5. Open the generated URL, invite it to your server
 
 ### 2. Configure
@@ -106,6 +164,8 @@ cp .env.example .env
 #   GUILD_ID = your server ID (optional, faster sync)
 #   MOD_LOG_CHANNEL_NAME=mod-log  AUTOMOD_ENABLED=true
 #   ANTI_NUKE_ENABLED=true  ANTI_NUKE_ACTION=alert  (alert is the safe default)
+#   WELCOME_CHANNEL_NAME=welcome  GOODBYE_CHANNEL_NAME=goodbye
+#   DM_WELCOME=false  LEVELING_ENABLED=true  XP_COOLDOWN_SECONDS=60
 ```
 Get GUILD_ID: Discord Settings > Advanced > Developer Mode ON, then right-click your server name > Copy Server ID.
 
@@ -133,7 +193,9 @@ In Discord, as a mod:
 Same as the Server Memory bot: copy this whole folder to the spare laptop, install Python 3.11+, run `./run.sh` / `run.bat` once, leave the laptop on and plugged in. The bot must stay online to track activity — if it is offline, those messages are not counted (run `/activity_scan` after downtime to catch up).
 
 ## Files
-- `bot.py` — the bot, all 40 slash commands + tracking, AutoMod and anti-nuke events
+- `bot.py` — the bot, all 62 slash commands + tracking, AutoMod, anti-nuke, welcome/goodbye, leveling, reminder loop
+- `welcome.py` — per-guild settings store + welcome/goodbye embed builders + templates
+- `universal.py` — XP/leveling, AFK, reminders, polls, dice/8-ball/coinflip helpers
 - `moderation.py` — warnings/mod-log store + pure AutoMod checks
 - `antinuke.py` — anti-nuke events/whitelist + threshold evaluation
 - `activity.py` — SQLite tracker + all aggregation (overview, top, channels, heatmap, member, export, health, trend, streaks, engagement, retention, segments)
@@ -141,23 +203,23 @@ Same as the Server Memory bot: copy this whole folder to the spare laptop, insta
 - `requirements.txt` — discord.py, python-dotenv
 - `.env.example` — config template (copy to `.env`, never commit `.env`)
 - `run.sh` / `run.bat` — one-command setup + run
-- `test_activity.py` / `test_moderation.py` — offline tests, no token needed
+- `test_activity.py` / `test_moderation.py` / `test_universal.py` — offline tests, no token needed
 - `CHANGELOG.md` — version history
 - `js/` — the same bot in JavaScript (see `js/README.md`)
 - `server_activity.db` — created automatically on first run
 
 ## How to test it (without a token)
 ```bash
-python3 -m py_compile bot.py activity.py moderation.py antinuke.py config.py test_activity.py test_moderation.py
-python3 test_activity.py && python3 test_moderation.py
+python3 -m py_compile bot.py activity.py moderation.py antinuke.py welcome.py universal.py config.py test_activity.py test_moderation.py test_universal.py
+python3 test_activity.py && python3 test_moderation.py && python3 test_universal.py
 # must print ALL TESTS PASS
 ```
-The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves, the CSV export, and the advanced v2 features (health score, trend forecast, streaks, engagement, voice/reactions leaderboards, dead channels, inactive members, retention, segments, dashboard bundle). The JS test checks the same numbers. `test_moderation.py` covers warnings CRUD, mod log, AutoMod (spam/invite/caps/mentions/blocked words), escalation thresholds, anti-nuke thresholds/window expiry/whitelist+owner exemption — same scenarios in JS.
+The test simulates 100 messages from 3 users over 10 days and checks overview, top members/channels, heatmap, member stats, voice minutes (60), joins/leaves, the CSV export, and the advanced v2 features (health score, trend forecast, streaks, engagement, voice/reactions leaderboards, dead channels, inactive members, retention, segments, dashboard bundle). The JS test checks the same numbers. `test_moderation.py` covers warnings CRUD, mod log, AutoMod (spam/invite/caps/mentions/blocked words), escalation thresholds, anti-nuke thresholds/window expiry/whitelist+owner exemption. `test_universal.py` covers welcome templates/embed data, settings roundtrip, XP cooldown/level curve/rank/top, AFK, reminders, poll voting/percentages, dice parsing, 8-ball/coinflip — same scenarios and numbers in JS.
 
 ## Safety
 - **Never share your bot token.** Anyone with it can control your bot. If it leaks, reset it in the Developer Portal immediately.
 - Never put your token in chat, in a public repo, or in a screenshot.
-- Moderation commands are permission-checked (Manage Messages / Kick / Ban / Moderate Members / Manage Channels as listed above); anti-nuke whitelist/test need Administrator or Manage Server, lockdown needs Administrator.
+- Moderation commands are permission-checked (Manage Messages / Kick / Ban / Moderate Members / Manage Channels as listed above); anti-nuke whitelist/test need Administrator or Manage Server, lockdown needs Administrator; welcome/goodbye/autorole/suggestions/level-up setup needs Manage Server.
 - Anti-nuke defaults to **alert only**. Only set `ANTI_NUKE_ACTION=quarantine` or `ban` after testing on a test server, and whitelist your trusted admins first (`/antinuke_whitelist_add` or `ANTI_NUKE_TRUSTED_IDS`).
 - The bot only tracks your server, it does not share that data elsewhere.
 - All data is stored locally in `server_activity.db` — delete that file to wipe the history.

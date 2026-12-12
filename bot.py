@@ -1,7 +1,9 @@
 """
-Discord Server Activity Analyzer Bot - v4 (moderation + anti-nuke)
-A standalone bot that lives in your server and answers activity
-questions in Discord, instead of needing an uploaded export.
+Universal Bot - v5 (welcome/goodbye + leveling + community)
+One bot for any server: Activity Analytics + Moderation + AutoMod +
+Anti-Nuke + Welcome/Goodbye + Leveling + Utility + Polls/Suggestions/
+AFK/Reminders + Fun. (Repo name stays discord-server-activity-
+analyzer-bot; the bot itself is now the Universal Bot.)
 
 It tracks (in local SQLite, server_activity.db):
 - every message: who, which channel, when
@@ -14,12 +16,17 @@ re-render in place. List commands (/top, /channels, /streaks,
 /voice_top, /reactions_top, /dead_channels) are paginated ranked
 embeds with Prev/Next buttons. /help lists every command, grouped.
 
-Commands (40): 20 activity/UI commands below, plus moderation
+Commands (62): the 20 activity/UI commands below, moderation
 (/warn /warnings /clear_warnings /kick /ban /unban /timeout
-/untimeout /purge /slowmode /lock /unlock /modlog + AutoMod) and
+/untimeout /purge /slowmode /lock /unlock /modlog + AutoMod),
 anti-nuke (/antinuke_status /antinuke_whitelist_add
 /antinuke_whitelist_remove /antinuke_whitelist /lockdown
-/unlockdown /antinuke_test). Anti-nuke defaults to ALERT ONLY.
+/unlockdown /antinuke_test; alert-only by default), welcome/goodbye
+(/set_welcome /set_goodbye /welcome_test /goodbye_test /autorole
+/welcome_config /set_levelup), leveling (/rank /levels_top),
+utility (/ping /serverinfo /userinfo /avatar /botinfo), community
+(/poll /suggest /set_suggestions /afk /remind) and fun
+(/eightball /coinflip /roll).
 - /help - grouped command list
 - /activity [days] - overview, with period buttons
 - /top [days] [limit] - most active members, paginated
@@ -42,11 +49,14 @@ anti-nuke (/antinuke_status /antinuke_whitelist_add
 - /dashboard_export [days] - mod only: JSON bundle for the web dashboard
 
 Setup: see README.md. Needs Message Content + Server Members +
-Voice States intents, a token in .env, and for moderation/anti-nuke
-the bot role needs View Audit Log, Ban/Kick Members, Moderate
-Members, Manage Messages, Manage Channels and Manage Roles.
+Voice States intents, a token in .env, and for moderation/anti-nuke/
+autorole the bot role needs View Audit Log, Ban/Kick Members,
+Moderate Members, Manage Messages, Manage Channels and Manage Roles
+(above the autorole/moderated roles). Welcome/goodbye need the
+Server Members intent (already required above).
 Never share the token or paste it in chat.
 """
+import asyncio
 import csv
 import io
 import json
@@ -62,6 +72,11 @@ import config
 from activity import ActivityStore
 from antinuke import DEFAULT_THRESHOLDS, AntiNukeStore
 from moderation import ModerationStore, check_message, escalation_for
+from universal import (UniversalStore, coinflip, create_poll, eightball,
+                       poll_results, roll_dice, vote_poll)
+from welcome import (GuildSettingsStore, build_goodbye_embed_data,
+                     build_welcome_embed_data, format_duration,
+                     is_valid_color, parse_color)
 
 TOKEN = config.DISCORD_TOKEN
 GUILD_ID = config.GUILD_ID
@@ -78,6 +93,12 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 store = ActivityStore(config.DB_PATH)
 mod_store = ModerationStore(config.DB_PATH)
 nuke_store = AntiNukeStore(config.DB_PATH)
+settings_store = GuildSettingsStore(config.DB_PATH)
+universal_store = UniversalStore(config.DB_PATH)
+BOT_VERSION = "5.0.0"
+COMMAND_COUNT = 62
+START_TIME = time.time()
+_reminder_task = None
 # AutoMod spam tracking: (guild_id, user_id) -> [epoch seconds]
 _recent_messages = {}
 
@@ -90,8 +111,8 @@ BLURPLE = discord.Colour.blurple()
 GREEN = discord.Colour.green()
 ORANGE = discord.Colour.orange()
 RED = discord.Colour.red()
-AUTHOR = "Activity Analyzer"
-FOOTER_TAG = "Tracked live in your server"
+AUTHOR = "Universal Bot"
+FOOTER_TAG = "Universal Bot • Tracked live in your server"
 
 
 def _days(value: int) -> int:
@@ -353,8 +374,9 @@ def _trend_embed(guild_id, days, total_members=None):
 
 def _help_embed():
     embed = _embed(
-        "📖 Activity Analyzer — help",
-        "Every command takes an optional `days` (7, 14, 30 or 90; default 30). "
+        "📖 Universal Bot — help",
+        "**62 commands, one bot for any server.** Activity commands take "
+        "an optional `days` (7, 14, 30 or 90; default 30). "
         "`/activity`, `/health` and `/trend` have period buttons; "
         "leaderboards paginate with Prev/Next.")
     embed.add_field(name="📊 Overview", value=(
@@ -393,6 +415,27 @@ def _help_embed():
         "`/lockdown` · `/unlockdown` — lock/unlock all channels (admin)\n"
         "`/antinuke_test` — simulate thresholds, harms nobody\n"
         "Default mode is **alert only** — nobody is auto-banned"), inline=False)
+    embed.add_field(name="👋 Welcome & goodbye", value=(
+        "Welcome/goodbye embeds post automatically on join/leave\n"
+        "`/set_welcome` · `/set_goodbye` — channel, message, colour (Manage Server)\n"
+        "`/welcome_test` · `/goodbye_test` — preview the embed\n"
+        "`/autorole` — role given to new members · `/welcome_config` — current setup\n"
+        "Placeholders: `{user}` `{username}` `{server}` `{member_count}`"), inline=False)
+    embed.add_field(name="⭐ Leveling", value=(
+        "`/rank [@user]` — level, XP, progress bar, rank #\n"
+        "`/levels_top` — XP leaderboard\n"
+        "`/set_levelup` — where level-up embeds post (Manage Server)\n"
+        "15–25 XP per message, 60s cooldown"), inline=False)
+    embed.add_field(name="🧰 Utility", value=(
+        "`/ping` · `/serverinfo` · `/userinfo [@user]` · `/avatar [@user]` · `/botinfo`"),
+        inline=False)
+    embed.add_field(name="🗳️ Community", value=(
+        "`/poll <question> [options]` — vote with buttons, one vote each\n"
+        "`/suggest <text>` — suggestion embed with 👍/👎 · `/set_suggestions` (Manage Server)\n"
+        "`/afk [reason]` — toggle AFK; mentioning you shows your reason\n"
+        "`/remind <minutes> <text>` — reminder ping when due"), inline=False)
+    embed.add_field(name="🎲 Fun", value=(
+        "`/eightball <question>` · `/coinflip` · `/roll [2d6]`"), inline=False)
     return embed
 
 
@@ -400,7 +443,10 @@ def _help_embed():
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} - Activity Analyzer Bot v4 ready")
+    print(f"Logged in as {bot.user} - Universal Bot v{BOT_VERSION} ready")
+    global _reminder_task
+    if _reminder_task is None or _reminder_task.done():
+        _reminder_task = asyncio.create_task(_reminder_loop())
     try:
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
@@ -427,10 +473,16 @@ async def on_message(message: discord.Message):
         has_attachment=bool(message.attachments),
     )
     # AutoMod runs after tracking and can never break it.
+    automod_violation = False
     try:
-        await _run_automod(message)
+        automod_violation = await _run_automod(message)
     except Exception as e:
         print(f"AutoMod error (tracking unaffected): {e}")
+    # AFK + XP leveling also run after tracking, fully guarded.
+    try:
+        await _handle_message_universal(message, automod_violation)
+    except Exception as e:
+        print(f"Universal message handler error (tracking unaffected): {e}")
     await bot.process_commands(message)
 
 
@@ -468,6 +520,10 @@ async def on_voice_state_update(member, before, after):
 async def on_member_join(member):
     if member.guild:
         store.log_member_event(member.guild.id, member.id, str(member), "join")
+        try:
+            await _send_welcome(member)
+        except Exception as e:
+            print(f"Welcome error: {e}")
 
 
 @bot.event
@@ -478,6 +534,10 @@ async def on_member_remove(member):
         # check the audit log. A voluntary leave has no kick entry; if
         # the actor is unknown we alert only and punish nobody.
         try:
+            await _send_goodbye(member)
+        except Exception as e:
+            print(f"Goodbye error: {e}")
+        try:
             actor = await _audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
             if actor is not None and not (bot.user and actor.id == bot.user.id):
                 await _handle_antinuke(member.guild, "kick", member.id, str(member), actor)
@@ -487,7 +547,7 @@ async def on_member_remove(member):
 
 # ---------- Slash commands ----------
 
-@bot.tree.command(name="help", description="All Activity Analyzer commands, grouped")
+@bot.tree.command(name="help", description="All 62 Universal Bot commands, grouped")
 async def help_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=_help_embed())
 
@@ -947,12 +1007,13 @@ async def dashboard_export(interaction: discord.Interaction, days: int = 30):
 # ---------- AutoMod + anti-nuke event handling (v4) ----------
 
 async def _run_automod(message):
+    """Returns True if a violation was actioned (message removed)."""
     if not config.AUTOMOD_ENABLED or not message.guild:
-        return
+        return False
     member = message.author
     perms = getattr(member, "guild_permissions", None)
     if perms is not None and (perms.administrator or perms.manage_messages):
-        return  # mods/admins are exempt from AutoMod
+        return False  # mods/admins are exempt from AutoMod
     now = time.time()
     key = (str(message.guild.id), str(member.id))
     recent = [t for t in _recent_messages.get(key, []) if now - t <= 10]
@@ -962,7 +1023,7 @@ async def _run_automod(message):
         message.content, recent,
         {"blocked_words": config.AUTOMOD_BLOCKED_WORDS})
     if not violations:
-        return
+        return False
     kinds = ", ".join(v["kind"] for v in violations)
     try:
         await message.delete()
@@ -1000,6 +1061,7 @@ async def _run_automod(message):
         await notice.delete(delay=8)
     except discord.HTTPException:
         pass
+    return True
 
 
 async def _audit_actor(guild, action, target_id=None):
@@ -1597,6 +1659,746 @@ async def antinuke_test_cmd(interaction: discord.Interaction):
            " — this mode WILL punish a non-exempt actor. Test on a test server first."),
         colour=BLURPLE, footer_extra="Anti-nuke")
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+
+# ---------- Universal Bot (v5): welcome, leveling, utility, community, fun ----------
+
+def _settings_defaults():
+    """Env/config defaults that per-guild /set_* settings override."""
+    return {
+        "welcome_message": config.WELCOME_MESSAGE,
+        "goodbye_message": config.GOODBYE_MESSAGE,
+        "welcome_color": config.WELCOME_COLOR,
+        "goodbye_color": config.GOODBYE_COLOR,
+        "welcome_image_url": config.WELCOME_IMAGE_URL or "",
+        "dm_welcome": "true" if config.DM_WELCOME else "false",
+        "autorole_id": config.AUTOROLE_ID or "",
+    }
+
+
+def _guild_settings(guild):
+    return settings_store.get_all(str(guild.id), _settings_defaults())
+
+
+def _truthy(value) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_channel(guild, channel_id, channel_name):
+    """Configured channel by ID first, then by name. None if not found."""
+    if guild is None:
+        return None
+    if channel_id:
+        try:
+            ch = guild.get_channel(int(channel_id))
+            if ch is not None:
+                return ch
+        except (TypeError, ValueError):
+            pass
+    if channel_name:
+        return discord.utils.get(guild.text_channels, name=channel_name)
+    return None
+
+
+def _welcome_channel(guild, settings):
+    return _resolve_channel(guild, settings.get("welcome_channel_id"),
+                            config.WELCOME_CHANNEL_NAME)
+
+
+def _goodbye_channel(guild, settings):
+    # Only a configured/found goodbye channel — no fallback to welcome,
+    # so servers that never set one up are not spammed with goodbyes.
+    return _resolve_channel(guild, settings.get("goodbye_channel_id"),
+                            config.GOODBYE_CHANNEL_NAME)
+
+
+def _suggestions_channel(guild, settings):
+    return _resolve_channel(guild, settings.get("suggestions_channel_id"),
+                            config.SUGGESTIONS_CHANNEL_NAME)
+
+
+def _embed_from_data(data, footer_extra=None):
+    """welcome.py plain dict -> designed discord.Embed."""
+    embed = _embed(data["title"], data["description"],
+                   colour=discord.Colour(data["color"]),
+                   footer_extra=footer_extra)
+    # _embed puts the shared footer last; welcome data has its own
+    # footer (server + member count), so it goes first.
+    embed.set_footer(text=" • ".join(
+        [data["footer"]] + ([footer_extra] if footer_extra else [])
+        + [FOOTER_TAG]))
+    for field in data["fields"]:
+        embed.add_field(name=field["name"], value=field["value"],
+                        inline=field["inline"])
+    if data.get("thumbnail_url"):
+        embed.set_thumbnail(url=data["thumbnail_url"])
+    if data.get("image_url"):
+        embed.set_image(url=data["image_url"])
+    return embed
+
+
+def _welcome_data_for(member, settings):
+    guild = member.guild
+    return build_welcome_embed_data(
+        username=str(member), server_name=guild.name,
+        member_count=guild.member_count, user_mention=member.mention,
+        avatar_url=member.display_avatar.url,
+        account_created_at=member.created_at,
+        joined_at=getattr(member, "joined_at", None),
+        message_template=settings.get("welcome_message"),
+        color=settings.get("welcome_color"),
+        image_url=settings.get("welcome_image_url") or None)
+
+
+def _goodbye_data_for(member, settings):
+    guild = member.guild
+    return build_goodbye_embed_data(
+        username=str(member), server_name=guild.name,
+        member_count=guild.member_count, user_mention=member.mention,
+        avatar_url=member.display_avatar.url,
+        joined_at=getattr(member, "joined_at", None),
+        message_template=settings.get("goodbye_message"),
+        color=settings.get("goodbye_color"))
+
+
+async def _send_welcome(member):
+    """Welcome embed + optional DM + auto-role. Best-effort: every
+    step is guarded so a missing channel/role never crashes the bot."""
+    guild = member.guild
+    if guild is None or member.bot:
+        return
+    settings = _guild_settings(guild)
+    embed = _embed_from_data(_welcome_data_for(member, settings),
+                             footer_extra="Welcome")
+    channel = _welcome_channel(guild, settings)
+    if channel is not None:
+        try:
+            await channel.send(content=member.mention, embed=embed)
+        except discord.HTTPException:
+            pass
+    if _truthy(settings.get("dm_welcome")):
+        await _dm_user(member, embed)
+    autorole_id = settings.get("autorole_id")
+    if autorole_id:
+        try:
+            role = guild.get_role(int(autorole_id))
+            if role is not None:
+                await member.add_roles(role, reason="Universal Bot autorole")
+        except (discord.HTTPException, TypeError, ValueError):
+            pass
+
+
+async def _send_goodbye(member):
+    guild = member.guild
+    if guild is None or member.bot:
+        return
+    settings = _guild_settings(guild)
+    channel = _goodbye_channel(guild, settings)
+    if channel is None:
+        return
+    try:
+        await channel.send(embed=_embed_from_data(
+            _goodbye_data_for(member, settings), footer_extra="Goodbye"))
+    except discord.HTTPException:
+        pass
+
+
+async def _handle_message_universal(message, automod_violation=False):
+    """AFK clear/mention notices + XP leveling, after tracking."""
+    guild = message.guild
+    author = message.author
+    guild_id = str(guild.id)
+
+    # Speaking clears your own AFK.
+    if universal_store.get_afk(guild_id, str(author.id)) is not None:
+        universal_store.clear_afk(guild_id, str(author.id))
+        try:
+            notice = await message.channel.send(embed=_embed(
+                "👋 Welcome back!",
+                f"{author.mention}, your AFK status was cleared.",
+                colour=GREEN, footer_extra="AFK"))
+            await notice.delete(delay=8)
+        except discord.HTTPException:
+            pass
+
+    # Mentioning an AFK member shows their reason + since when.
+    for mentioned in message.mentions:
+        if mentioned.bot or mentioned.id == author.id:
+            continue
+        afk = universal_store.get_afk(guild_id, str(mentioned.id))
+        if afk is not None:
+            try:
+                await message.channel.send(embed=_embed(
+                    "💤 AFK",
+                    f"**{mentioned}** is AFK: {afk['reason']}\n"
+                    f"Since `{afk['ts'][:16].replace('T', ' ')} UTC`",
+                    colour=ORANGE, footer_extra="AFK"))
+            except discord.HTTPException:
+                pass
+
+    # XP leveling (not for AutoMod-removed messages).
+    if not config.LEVELING_ENABLED or automod_violation:
+        return
+    result = universal_store.add_xp(
+        guild_id, str(author.id), str(author),
+        cooldown_seconds=config.XP_COOLDOWN_SECONDS)
+    if result["leveled_up"]:
+        settings = _guild_settings(guild)
+        channel = (_resolve_channel(guild, settings.get("levelup_channel_id"),
+                                    None) or message.channel)
+        embed = _embed(
+            "⭐ Level up!",
+            f"{author.mention} reached **level {result['level']}**! "
+            f"({result['xp']:,} XP total)",
+            colour=GREEN, footer_extra="Leveling")
+        embed.set_thumbnail(url=author.display_avatar.url)
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+
+async def _reminder_loop():
+    """Post due reminders every 30s. Reminders only fire while the
+    bot is online; overdue ones fire on the next start."""
+    while True:
+        try:
+            for reminder in universal_store.list_due_reminders():
+                # Mark done first so a missing channel cannot loop forever.
+                universal_store.mark_reminder_done(reminder["id"])
+                guild = bot.get_guild(int(reminder["guild_id"]))
+                channel = (guild.get_channel(int(reminder["channel_id"]))
+                           if guild is not None else None)
+                if channel is None:
+                    continue
+                try:
+                    await channel.send(
+                        content=f"<@{reminder['user_id']}>",
+                        embed=_embed(
+                            "⏰ Reminder",
+                            f"<@{reminder['user_id']}>, you asked me to "
+                            f"remind you: **{reminder['text']}**",
+                            colour=BLURPLE, footer_extra="Reminders"))
+                except discord.HTTPException:
+                    pass
+        except Exception as e:
+            print(f"Reminder loop error: {e}")
+        await asyncio.sleep(30)
+
+
+async def _require_manage_server(interaction) -> bool:
+    return await _require_perm(interaction, "manage_guild", "Manage Server")
+
+
+def _date_text(dt):
+    return dt.strftime("%d %b %Y") if dt is not None else "unknown"
+
+
+# ----- Welcome / goodbye setup commands -----
+
+@bot.tree.command(name="set_welcome", description="Set welcome channel/message/colour/image (Manage Server)")
+@app_commands.describe(channel="Channel for welcome embeds",
+                       message="Template with {user} {username} {server} {member_count}",
+                       color="Hex colour like #5865F2",
+                       image_url="Banner image URL for the welcome embed")
+async def set_welcome_cmd(interaction: discord.Interaction,
+                          channel: discord.TextChannel,
+                          message: str = None, color: str = None,
+                          image_url: str = None):
+    if not await _require_manage_server(interaction):
+        return
+    if message is not None and len(message) > 1000:
+        await interaction.response.send_message(embed=_empty(
+            "💬 Message too long",
+            "Welcome message must be 1000 characters or less."), ephemeral=True)
+        return
+    if color is not None and not is_valid_color(color):
+        await interaction.response.send_message(embed=_empty(
+            "🎨 Invalid colour", "Use a hex colour like `#5865F2`."), ephemeral=True)
+        return
+    if image_url is not None and not image_url.startswith(("http://", "https://")):
+        await interaction.response.send_message(embed=_empty(
+            "🖼️ Invalid image URL", "The image URL must start with http:// or https://."),
+            ephemeral=True)
+        return
+    guild_id = str(interaction.guild_id)
+    settings_store.set_setting(guild_id, "welcome_channel_id", str(channel.id))
+    if message is not None:
+        settings_store.set_setting(guild_id, "welcome_message", message)
+    if color is not None:
+        settings_store.set_setting(guild_id, "welcome_color", color)
+    if image_url is not None:
+        settings_store.set_setting(guild_id, "welcome_image_url", image_url)
+    embed = _embed("👋 Welcome set up",
+                   f"Welcome embeds will post in {channel.mention} when a "
+                   "member joins. Preview with `/welcome_test`.",
+                   colour=GREEN, footer_extra="Welcome")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="set_goodbye", description="Set goodbye channel/message/colour (Manage Server)")
+@app_commands.describe(channel="Channel for goodbye embeds",
+                       message="Template with {user} {username} {server} {member_count}",
+                       color="Hex colour like #99AAB5")
+async def set_goodbye_cmd(interaction: discord.Interaction,
+                          channel: discord.TextChannel,
+                          message: str = None, color: str = None):
+    if not await _require_manage_server(interaction):
+        return
+    if message is not None and len(message) > 1000:
+        await interaction.response.send_message(embed=_empty(
+            "💬 Message too long",
+            "Goodbye message must be 1000 characters or less."), ephemeral=True)
+        return
+    if color is not None and not is_valid_color(color):
+        await interaction.response.send_message(embed=_empty(
+            "🎨 Invalid colour", "Use a hex colour like `#99AAB5`."), ephemeral=True)
+        return
+    guild_id = str(interaction.guild_id)
+    settings_store.set_setting(guild_id, "goodbye_channel_id", str(channel.id))
+    if message is not None:
+        settings_store.set_setting(guild_id, "goodbye_message", message)
+    if color is not None:
+        settings_store.set_setting(guild_id, "goodbye_color", color)
+    embed = _embed("👋 Goodbye set up",
+                   f"Goodbye embeds will post in {channel.mention} when a "
+                   "member leaves. Preview with `/goodbye_test`.",
+                   colour=GREEN, footer_extra="Goodbye")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="welcome_test", description="Preview the welcome embed for yourself (Manage Server)")
+async def welcome_test_cmd(interaction: discord.Interaction):
+    if not await _require_manage_server(interaction):
+        return
+    settings = _guild_settings(interaction.guild)
+    embed = _embed_from_data(_welcome_data_for(interaction.user, settings),
+                             footer_extra="Welcome test")
+    await interaction.response.send_message(
+        content="Preview only — this is what new members will see:",
+        embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="goodbye_test", description="Preview the goodbye embed for yourself (Manage Server)")
+async def goodbye_test_cmd(interaction: discord.Interaction):
+    if not await _require_manage_server(interaction):
+        return
+    settings = _guild_settings(interaction.guild)
+    embed = _embed_from_data(_goodbye_data_for(interaction.user, settings),
+                             footer_extra="Goodbye test")
+    await interaction.response.send_message(
+        content="Preview only — this is what posts when a member leaves:",
+        embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="autorole", description="Set/clear the role given to new members (Manage Server)")
+@app_commands.describe(role="Role to give on join — omit to clear the autorole")
+async def autorole_cmd(interaction: discord.Interaction,
+                       role: discord.Role = None):
+    if not await _require_manage_server(interaction):
+        return
+    guild_id = str(interaction.guild_id)
+    if role is None:
+        settings_store.set_setting(guild_id, "autorole_id", None)
+        await interaction.response.send_message(embed=_embed(
+            "🎭 Autorole cleared", "New members will not get an automatic role.",
+            colour=GREEN, footer_extra="Welcome"), ephemeral=True)
+        return
+    if role.is_default():
+        await interaction.response.send_message(embed=_empty(
+            "🎭 Pick a real role", "The autorole cannot be @everyone."), ephemeral=True)
+        return
+    settings_store.set_setting(guild_id, "autorole_id", str(role.id))
+    await interaction.response.send_message(embed=_embed(
+        "🎭 Autorole set",
+        f"New members will get {role.mention} automatically.\n"
+        "The bot needs **Manage Roles** and its role must be **above** "
+        f"{role.mention} in Server Settings > Roles, or Discord blocks it.",
+        colour=GREEN, footer_extra="Welcome"), ephemeral=True)
+
+
+@bot.tree.command(name="welcome_config", description="Show welcome/goodbye/autorole setup (Manage Server)")
+async def welcome_config_cmd(interaction: discord.Interaction):
+    if not await _require_manage_server(interaction):
+        return
+    guild = interaction.guild
+    settings = _guild_settings(guild)
+    welcome_ch = _welcome_channel(guild, settings)
+    goodbye_ch = _goodbye_channel(guild, settings)
+    suggestions_ch = _suggestions_channel(guild, settings)
+    levelup_ch = _resolve_channel(guild, settings.get("levelup_channel_id"), None)
+    autorole = None
+    if settings.get("autorole_id"):
+        try:
+            autorole = guild.get_role(int(settings["autorole_id"]))
+        except (TypeError, ValueError):
+            autorole = None
+    embed = _embed("👋 Welcome configuration",
+                   "Per-guild settings override `.env` defaults. Change them "
+                   "with `/set_welcome`, `/set_goodbye`, `/autorole`, "
+                   "`/set_suggestions`, `/set_levelup`.",
+                   footer_extra="Welcome")
+    embed.add_field(name="👋 Welcome channel",
+                    value=welcome_ch.mention if welcome_ch else
+                    f"none found (create #{config.WELCOME_CHANNEL_NAME} or /set_welcome)",
+                    inline=True)
+    embed.add_field(name="🚪 Goodbye channel",
+                    value=goodbye_ch.mention if goodbye_ch else
+                    f"none found (create #{config.GOODBYE_CHANNEL_NAME} or /set_goodbye)",
+                    inline=True)
+    embed.add_field(name="🎭 Autorole",
+                    value=autorole.mention if autorole else "not set", inline=True)
+    embed.add_field(name="💬 Welcome message",
+                    value=f"`{str(settings.get('welcome_message'))[:500]}`", inline=False)
+    embed.add_field(name="💬 Goodbye message",
+                    value=f"`{str(settings.get('goodbye_message'))[:500]}`", inline=False)
+    embed.add_field(name="🎨 Colours",
+                    value=f"Welcome `#{parse_color(settings.get('welcome_color')):06X}` · "
+                          f"Goodbye `#{parse_color(settings.get('goodbye_color'), 0x99AAB5):06X}`",
+                    inline=True)
+    embed.add_field(name="✉️ DM welcome",
+                    value="on" if _truthy(settings.get("dm_welcome")) else "off",
+                    inline=True)
+    embed.add_field(name="🖼️ Welcome image",
+                    value=settings.get("welcome_image_url") or "not set", inline=True)
+    embed.add_field(name="💡 Suggestions channel",
+                    value=suggestions_ch.mention if suggestions_ch else "not set",
+                    inline=True)
+    embed.add_field(name="⭐ Level-up channel",
+                    value=levelup_ch.mention if levelup_ch else
+                    "same channel as the message", inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="set_levelup", description="Set/clear the level-up announcement channel (Manage Server)")
+@app_commands.describe(channel="Channel for level-up embeds — omit to use the message channel")
+async def set_levelup_cmd(interaction: discord.Interaction,
+                          channel: discord.TextChannel = None):
+    if not await _require_manage_server(interaction):
+        return
+    settings_store.set_setting(str(interaction.guild_id),
+                               "levelup_channel_id",
+                               str(channel.id) if channel else None)
+    await interaction.response.send_message(embed=_embed(
+        "⭐ Level-up channel " + ("set" if channel else "cleared"),
+        f"Level-up embeds will post in {channel.mention}." if channel else
+        "Level-up embeds will post in the channel where the member leveled up.",
+        colour=GREEN, footer_extra="Leveling"), ephemeral=True)
+
+
+# ----- Leveling commands -----
+
+@bot.tree.command(name="rank", description="Your level, XP, progress and rank")
+@app_commands.describe(user="Member to check (default: you)")
+async def rank_cmd(interaction: discord.Interaction,
+                   user: discord.Member = None):
+    target = user or interaction.user
+    data = universal_store.get_rank(str(interaction.guild_id), str(target.id))
+    rank_text = (f"**#{data['rank']}** of {data['total_ranked']}"
+                 if data["rank"] else "unranked — send a message to earn XP")
+    embed = _embed(
+        f"⭐ {target} — level {data['level']}",
+        f"`{_pct_bar(data['pct'], width=20)}` {data['pct']}%\n"
+        f"{data['into_level']:,} / {data['next_level_xp'] - data['current_level_xp']:,} XP "
+        f"to level {data['level'] + 1} ({data['needed_for_next']:,} XP to go)",
+        colour=GREEN if data["xp"] else ORANGE, footer_extra="Leveling")
+    embed.add_field(name="✨ Total XP", value=f"**{data['xp']:,}**", inline=True)
+    embed.add_field(name="🏅 Rank", value=rank_text, inline=True)
+    embed.add_field(name="💬 Messages counted",
+                    value=f"**{data['messages']:,}**", inline=True)
+    embed.set_thumbnail(url=target.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="levels_top", description="XP leaderboard — top members by level")
+async def levels_top_cmd(interaction: discord.Interaction):
+    rows = universal_store.top_levels(str(interaction.guild_id), 10)
+    if not rows:
+        await interaction.response.send_message(embed=_empty(
+            "⭐ No XP yet", "Nobody has earned XP yet — send a message to start leveling."),
+            ephemeral=True)
+        return
+    peak = rows[0]["xp"]
+    lines = [
+        f"{_rank(i + 1)} **{row['username']}** — level **{row['level']}**\n"
+        f"`{_bar(row['xp'], peak)}` {row['xp']:,} XP · {row['messages']:,} msgs"
+        for i, row in enumerate(rows)]
+    await interaction.response.send_message(embed=_embed(
+        "⭐ XP leaderboard", "\n".join(lines), footer_extra="Leveling"))
+
+
+# ----- Utility commands -----
+
+@bot.tree.command(name="ping", description="Bot latency")
+async def ping_cmd(interaction: discord.Interaction):
+    latency = bot.latency
+    ms = f"{round(latency * 1000)} ms" if latency == latency else "unknown"
+    await interaction.response.send_message(embed=_embed(
+        "🏓 Pong!", f"Gateway latency: **{ms}**", colour=GREEN,
+        footer_extra="Utility"))
+
+
+@bot.tree.command(name="serverinfo", description="Server information")
+async def serverinfo_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    embed = _embed(f"🏠 {guild.name}",
+                   f"Created **{_date_text(guild.created_at)}**",
+                   footer_extra="Utility")
+    embed.add_field(name="👑 Owner", value=f"<@{guild.owner_id}>", inline=True)
+    embed.add_field(name="👥 Members",
+                    value=f"**{guild.member_count:,}**" if guild.member_count else "—",
+                    inline=True)
+    embed.add_field(name="📺 Channels",
+                    value=f"**{len(guild.text_channels)}** text · "
+                          f"**{len(guild.voice_channels)}** voice", inline=True)
+    embed.add_field(name="🎭 Roles", value=f"**{len(guild.roles)}**", inline=True)
+    embed.add_field(name="🚀 Boosts",
+                    value=f"**{guild.premium_subscription_count or 0}** "
+                          f"(level {guild.premium_tier})", inline=True)
+    embed.add_field(name="🆔 Server ID", value=f"`{guild.id}`", inline=True)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="userinfo", description="Member information")
+@app_commands.describe(user="Member to check (default: you)")
+async def userinfo_cmd(interaction: discord.Interaction,
+                       user: discord.Member = None):
+    target = user or interaction.user
+    roles = [r.mention for r in reversed(target.roles) if not r.is_default()]
+    embed = _embed(f"👤 {target}", footer_extra="Utility")
+    embed.add_field(name="🆔 User ID", value=f"`{target.id}`", inline=True)
+    embed.add_field(name="📅 Account created",
+                    value=_date_text(target.created_at), inline=True)
+    embed.add_field(name="🕐 Joined server",
+                    value=_date_text(getattr(target, "joined_at", None)), inline=True)
+    embed.add_field(name="🤖 Bot", value="yes" if target.bot else "no", inline=True)
+    embed.add_field(name="🎭 Roles",
+                    value=", ".join(roles[:15])[:1000] if roles else "none",
+                    inline=False)
+    embed.set_thumbnail(url=target.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="avatar", description="Show a member's avatar, full size")
+@app_commands.describe(user="Member (default: you)")
+async def avatar_cmd(interaction: discord.Interaction,
+                     user: discord.Member = None):
+    target = user or interaction.user
+    url = target.display_avatar.url
+    embed = _embed(f"🖼️ {target}'s avatar", f"[Open full size]({url})",
+                   footer_extra="Utility")
+    embed.set_image(url=url)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="botinfo", description="About this Universal Bot")
+async def botinfo_cmd(interaction: discord.Interaction):
+    latency = bot.latency
+    ms = f"{round(latency * 1000)} ms" if latency == latency else "unknown"
+    embed = _embed(
+        "🤖 Universal Bot",
+        "One bot for any server: activity analytics, moderation, AutoMod, "
+        "anti-nuke, welcome/goodbye, leveling, utility, polls, "
+        "suggestions, AFK, reminders and fun.",
+        footer_extra="Utility")
+    embed.add_field(name="🏷️ Version", value=f"**{BOT_VERSION}**", inline=True)
+    embed.add_field(name="⌨️ Commands", value=f"**{COMMAND_COUNT}**", inline=True)
+    embed.add_field(name="⏱️ Uptime",
+                    value=format_duration(time.time() - START_TIME), inline=True)
+    embed.add_field(name="🏠 Servers", value=f"**{len(bot.guilds)}**", inline=True)
+    embed.add_field(name="🏓 Latency", value=f"**{ms}**", inline=True)
+    embed.add_field(name="📖 Help", value="`/help` lists every command", inline=True)
+    if bot.user is not None:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+
+# ----- Community: polls, suggestions, AFK, reminders -----
+
+def _poll_embed(poll, author_name):
+    results = poll_results(poll)
+    lines = []
+    for i, option in enumerate(poll["options"]):
+        lines.append(
+            f"**{i + 1}. {option}**\n"
+            f"`{_pct_bar(results['percentages'][i])}` "
+            f"{results['counts'][i]} vote(s) · {results['percentages'][i]}%")
+    return _embed(
+        f"🗳️ {poll['question'][:240]}",
+        "\n".join(lines) + f"\n\n**{results['total']}** total vote(s) — "
+        "tap a button to vote. One vote per member; tapping another "
+        "option moves your vote.",
+        footer_extra=f"Poll by {author_name}")
+
+
+class PollView(_BaseView):
+    """Vote buttons for /poll. State lives in memory: after a bot
+    restart old poll buttons stop working (documented in README)."""
+
+    def __init__(self, poll, author_name):
+        super().__init__(timeout=7 * 24 * 3600)
+        self.poll = poll
+        self.author_name = author_name
+        for i, option in enumerate(poll["options"]):
+            button = discord.ui.Button(
+                label=f"{i + 1}. {option}"[:80],
+                style=discord.ButtonStyle.primary,
+                custom_id=f"poll:{i}")
+            button.callback = self._make_callback(i)
+            self.add_item(button)
+
+    def _make_callback(self, index):
+        async def callback(interaction: discord.Interaction):
+            vote_poll(self.poll, str(interaction.user.id), index)
+            await interaction.response.edit_message(
+                embed=_poll_embed(self.poll, self.author_name), view=self)
+        return callback
+
+
+@bot.tree.command(name="poll", description="Start a poll with vote buttons")
+@app_commands.describe(question="Poll question",
+                       options="Comma-separated options, max 5 (default Yes, No)")
+async def poll_cmd(interaction: discord.Interaction, question: str,
+                   options: str = None):
+    try:
+        poll = create_poll(question,
+                           options.split(",") if options else None)
+    except ValueError as e:
+        await interaction.response.send_message(
+            embed=_empty("🗳️ Poll not created", str(e)), ephemeral=True)
+        return
+    view = PollView(poll, str(interaction.user))
+    await interaction.response.send_message(
+        embed=_poll_embed(poll, str(interaction.user)), view=view)
+    view.message = await interaction.original_response()
+
+
+@bot.tree.command(name="suggest", description="Send a suggestion to the suggestions channel")
+@app_commands.describe(text="Your suggestion")
+async def suggest_cmd(interaction: discord.Interaction, text: str):
+    settings = _guild_settings(interaction.guild)
+    channel = _suggestions_channel(interaction.guild, settings)
+    if channel is None:
+        await interaction.response.send_message(embed=_empty(
+            "💡 No suggestions channel",
+            f"Ask a mod to create **#{config.SUGGESTIONS_CHANNEL_NAME}** "
+            "or run `/set_suggestions`."),
+            ephemeral=True)
+        return
+    embed = _embed("💡 Suggestion", text[:2000], footer_extra="Suggestions")
+    embed.add_field(name="👤 Suggested by",
+                    value=f"{interaction.user.mention}", inline=True)
+    embed.add_field(name="🗳️ Vote", value="React 👍 or 👎 below", inline=True)
+    embed.set_thumbnail(url=interaction.user.display_avatar.url)
+    try:
+        message = await channel.send(embed=embed)
+        await message.add_reaction("👍")
+        await message.add_reaction("👎")
+    except discord.HTTPException:
+        await interaction.response.send_message(embed=_empty(
+            "💡 Could not post",
+            f"I cannot post in {channel.mention} — check my permissions."),
+            ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_embed(
+        "💡 Suggestion sent",
+        f"Posted in {channel.mention} for 👍/👎 voting.",
+        colour=GREEN, footer_extra="Suggestions"), ephemeral=True)
+
+
+@bot.tree.command(name="set_suggestions", description="Set the suggestions channel (Manage Server)")
+@app_commands.describe(channel="Channel where /suggest posts")
+async def set_suggestions_cmd(interaction: discord.Interaction,
+                              channel: discord.TextChannel):
+    if not await _require_manage_server(interaction):
+        return
+    settings_store.set_setting(str(interaction.guild_id),
+                               "suggestions_channel_id", str(channel.id))
+    await interaction.response.send_message(embed=_embed(
+        "💡 Suggestions channel set",
+        f"`/suggest` will post in {channel.mention}.",
+        colour=GREEN, footer_extra="Suggestions"), ephemeral=True)
+
+
+@bot.tree.command(name="afk", description="Toggle AFK status with an optional reason")
+@app_commands.describe(reason="Why you are away (shown when someone mentions you)")
+async def afk_cmd(interaction: discord.Interaction, reason: str = None):
+    guild_id = str(interaction.guild_id)
+    user_id = str(interaction.user.id)
+    if universal_store.get_afk(guild_id, user_id) is not None:
+        universal_store.clear_afk(guild_id, user_id)
+        await interaction.response.send_message(embed=_embed(
+            "👋 Welcome back!", "Your AFK status was cleared.",
+            colour=GREEN, footer_extra="AFK"), ephemeral=True)
+        return
+    universal_store.set_afk(guild_id, user_id, str(interaction.user),
+                            reason or "AFK")
+    await interaction.response.send_message(embed=_embed(
+        "💤 You are now AFK",
+        f"Reason: **{reason or 'AFK'}**\nAnyone who mentions you will see "
+        "this. Run `/afk` again or send a message to clear it.",
+        colour=ORANGE, footer_extra="AFK"), ephemeral=True)
+
+
+@bot.tree.command(name="remind", description="Set a reminder (1 minute to 30 days)")
+@app_commands.describe(minutes="Minutes from now (1-43200)",
+                       text="What to remind you about")
+async def remind_cmd(interaction: discord.Interaction, minutes: int,
+                     text: str):
+    if not 1 <= minutes <= 43200:
+        await interaction.response.send_message(embed=_empty(
+            "⏰ Invalid time", "Minutes must be between 1 and 43200 (30 days)."),
+            ephemeral=True)
+        return
+    due_ts = time.time() + minutes * 60
+    universal_store.add_reminder(
+        str(interaction.guild_id), str(interaction.channel_id),
+        str(interaction.user.id), text[:500], due_ts,
+        username=str(interaction.user))
+    await interaction.response.send_message(embed=_embed(
+        "⏰ Reminder set",
+        f"I will ping you in this channel <t:{int(due_ts)}:R>: **{text[:500]}**\n"
+        "Reminders fire while the bot is online; overdue ones fire on restart.",
+        colour=GREEN, footer_extra="Reminders"), ephemeral=True)
+
+
+# ----- Fun commands -----
+
+@bot.tree.command(name="eightball", description="Ask the magic 8-ball")
+@app_commands.describe(question="Your yes/no question")
+async def eightball_cmd(interaction: discord.Interaction, question: str):
+    await interaction.response.send_message(embed=_embed(
+        "🎱 Magic 8-ball",
+        f"**Q:** {question[:500]}\n**A:** {eightball()}",
+        footer_extra="Fun"))
+
+
+@bot.tree.command(name="coinflip", description="Flip a coin")
+async def coinflip_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_embed(
+        "🪙 Coin flip", f"It landed on **{coinflip()}**!",
+        footer_extra="Fun"))
+
+
+@bot.tree.command(name="roll", description="Roll dice, e.g. 2d6 or d20")
+@app_commands.describe(dice="Dice like 2d6, d20, 3d8 (default 1d6)")
+async def roll_cmd(interaction: discord.Interaction, dice: str = "1d6"):
+    try:
+        result = roll_dice(dice)
+    except ValueError as e:
+        await interaction.response.send_message(
+            embed=_empty("🎲 Invalid dice", f"{e}. Try `/roll dice:2d6`."),
+            ephemeral=True)
+        return
+    rolls_text = " + ".join(str(r) for r in result["rolls"])
+    await interaction.response.send_message(embed=_embed(
+        f"🎲 Rolled {result['spec']}",
+        f"**{result['total']}**" +
+        (f"  ({rolls_text})" if result["count"] > 1 else ""),
+        footer_extra="Fun"))
 
 
 

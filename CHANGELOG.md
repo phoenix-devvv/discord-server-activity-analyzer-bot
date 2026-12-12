@@ -1,5 +1,18 @@
 # Changelog
 
+## v5 — Universal Bot: welcome/goodbye, leveling, utility, community, fun (2026-12-12)
+
+Rebrand to **Universal Bot** (repo name unchanged): one bot for any server. 22 new commands in both Python (repo root) and JavaScript (`js/`). **62 commands total.** New modules `welcome.py`/`js/welcome.js` and `universal.py`/`js/universal.js`; new SQLite tables (guild_settings, xp, afk, reminders) in the same DB file — no migration, existing activity/moderation history keeps working. Activity, moderation and anti-nuke logic and test numbers unchanged.
+
+- **Welcome/goodbye embeds:** post automatically on join/leave — avatar thumbnail, mention, member number (`801st member`), account age, join date / time in server, custom colour and banner image. Templates support `{user}` `{username}` `{server}` `{member_count}`. Defaults post to `#welcome`/`#goodbye` if those channels exist; goodbye has no fallback channel, so unconfigured servers are not spammed.
+- **Setup commands (Manage Server):** `/set_welcome`, `/set_goodbye`, `/welcome_test`, `/goodbye_test`, `/autorole` (omit role to clear), `/welcome_config`, `/set_levelup`, `/set_suggestions`. Per-guild settings in SQLite override `.env` defaults. Optional DM welcome (`DM_WELCOME`) and auto-role on join (needs Manage Roles, bot role above the autorole). Welcome/goodbye need the Server Members intent.
+- **Leveling:** 15–25 XP per message, 60s cooldown (`XP_COOLDOWN_SECONDS`, `LEVELING_ENABLED`), never for bots or AutoMod-removed messages. Curve `level = floor(sqrt(xp/100))`. `/rank` (progress bar, rank #), `/levels_top`, level-up embeds.
+- **Utility:** `/ping`, `/serverinfo`, `/userinfo`, `/avatar`, `/botinfo` (version 5.0.0, 62 commands, uptime).
+- **Community:** `/poll` with vote buttons (max 5 options, one vote per member, live counts/%; votes in memory — old buttons stop after a restart), `/suggest` to the suggestions channel with 👍/👎, `/afk` toggle with mention notices, `/remind` (1 min–30 days; fires while online, overdue on restart, 30s check loop).
+- **Fun:** `/eightball`, `/coinflip`, `/roll` (dice parser `2d6`/`d20`, 1–20 dice, 2–1000 sides).
+- Config: `WELCOME_CHANNEL_NAME`, `GOODBYE_CHANNEL_NAME`, `WELCOME_MESSAGE`, `GOODBYE_MESSAGE`, `WELCOME_COLOR`, `GOODBYE_COLOR`, `WELCOME_IMAGE_URL`, `DM_WELCOME`, `AUTOROLE_ID`, `SUGGESTIONS_CHANNEL_NAME`, `LEVELING_ENABLED`, `XP_COOLDOWN_SECONDS` in both `.env.example` files. Embed author/footer rebranded to Universal Bot; `/help` groups expanded.
+- New offline tests `test_universal.py` + `js/test_universal.js` (templates, embed data, settings roundtrip, XP cooldown/level curve/rank/top, AFK, reminders, poll voting/percentages, dice, 8-ball/coinflip) — same results both languages. JS package 5.0.0.
+
 ## v4 — Moderation + anti-nuke (2026-12-12)
 
 20 new commands in both Python (repo root) and JavaScript (`js/`). **40 commands total.** New modules `moderation.py`/`js/moderation.js` and `antinuke.py`/`js/antinuke.js`; new SQLite tables (warnings, mod_actions, antinuke_events, antinuke_whitelist) in the same DB file — no migration, existing activity history keeps working.
