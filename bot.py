@@ -1,5 +1,5 @@
 """
-Discord Server Activity Analyzer Bot - v3 (UI redesign)
+Discord Server Activity Analyzer Bot - v4 (moderation + anti-nuke)
 A standalone bot that lives in your server and answers activity
 questions in Discord, instead of needing an uploaded export.
 
@@ -14,7 +14,12 @@ re-render in place. List commands (/top, /channels, /streaks,
 /voice_top, /reactions_top, /dead_channels) are paginated ranked
 embeds with Prev/Next buttons. /help lists every command, grouped.
 
-Commands (20):
+Commands (40): 20 activity/UI commands below, plus moderation
+(/warn /warnings /clear_warnings /kick /ban /unban /timeout
+/untimeout /purge /slowmode /lock /unlock /modlog + AutoMod) and
+anti-nuke (/antinuke_status /antinuke_whitelist_add
+/antinuke_whitelist_remove /antinuke_whitelist /lockdown
+/unlockdown /antinuke_test). Anti-nuke defaults to ALERT ONLY.
 - /help - grouped command list
 - /activity [days] - overview, with period buttons
 - /top [days] [limit] - most active members, paginated
@@ -37,14 +42,17 @@ Commands (20):
 - /dashboard_export [days] - mod only: JSON bundle for the web dashboard
 
 Setup: see README.md. Needs Message Content + Server Members +
-Voice States intents in the Developer Portal, and a token in .env.
+Voice States intents, a token in .env, and for moderation/anti-nuke
+the bot role needs View Audit Log, Ban/Kick Members, Moderate
+Members, Manage Messages, Manage Channels and Manage Roles.
 Never share the token or paste it in chat.
 """
 import csv
 import io
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import time
 
 import discord
 from discord import app_commands
@@ -52,6 +60,8 @@ from discord.ext import commands
 
 import config
 from activity import ActivityStore
+from antinuke import DEFAULT_THRESHOLDS, AntiNukeStore
+from moderation import ModerationStore, check_message, escalation_for
 
 TOKEN = config.DISCORD_TOKEN
 GUILD_ID = config.GUILD_ID
@@ -61,9 +71,15 @@ intents.message_content = True
 intents.members = True
 intents.voice_states = True
 intents.reactions = True
+intents.moderation = True  # audit-log / ban events for anti-nuke
+intents.guilds = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 store = ActivityStore(config.DB_PATH)
+mod_store = ModerationStore(config.DB_PATH)
+nuke_store = AntiNukeStore(config.DB_PATH)
+# AutoMod spam tracking: (guild_id, user_id) -> [epoch seconds]
+_recent_messages = {}
 
 VALID_DAYS = (7, 14, 30, 90)
 PAGE_SIZE = 10
@@ -364,6 +380,19 @@ def _help_embed():
         "`/activity_export` — daily CSV download\n"
         "`/inactive` — members who posted nothing\n"
         "`/dashboard_export` — JSON bundle for the web dashboard"), inline=False)
+    embed.add_field(name="🛡️ Moderation", value=(
+        "`/warn` · `/warnings` · `/clear_warnings` — warning system\n"
+        "`/kick` · `/ban` · `/unban` — remove members\n"
+        "`/timeout` · `/untimeout` — timeouts\n"
+        "`/purge` · `/slowmode` · `/lock` · `/unlock` — channel control\n"
+        "`/modlog` — recent mod actions\n"
+        "AutoMod deletes spam/invites/mention spam/caps automatically"), inline=False)
+    embed.add_field(name="🚨 Anti-nuke", value=(
+        "`/antinuke_status` — mode, thresholds, recent events\n"
+        "`/antinuke_whitelist_add` · `/antinuke_whitelist_remove` · `/antinuke_whitelist`\n"
+        "`/lockdown` · `/unlockdown` — lock/unlock all channels (admin)\n"
+        "`/antinuke_test` — simulate thresholds, harms nobody\n"
+        "Default mode is **alert only** — nobody is auto-banned"), inline=False)
     return embed
 
 
@@ -371,7 +400,7 @@ def _help_embed():
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} - Activity Analyzer Bot v3 ready")
+    print(f"Logged in as {bot.user} - Activity Analyzer Bot v4 ready")
     try:
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
@@ -397,6 +426,11 @@ async def on_message(message: discord.Message):
         ts=message.created_at.isoformat(),
         has_attachment=bool(message.attachments),
     )
+    # AutoMod runs after tracking and can never break it.
+    try:
+        await _run_automod(message)
+    except Exception as e:
+        print(f"AutoMod error (tracking unaffected): {e}")
     await bot.process_commands(message)
 
 
@@ -440,6 +474,15 @@ async def on_member_join(member):
 async def on_member_remove(member):
     if member.guild:
         store.log_member_event(member.guild.id, member.id, str(member), "leave")
+        # Kick detection is best-effort: Discord has no kick event, so we
+        # check the audit log. A voluntary leave has no kick entry; if
+        # the actor is unknown we alert only and punish nobody.
+        try:
+            actor = await _audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
+            if actor is not None and not (bot.user and actor.id == bot.user.id):
+                await _handle_antinuke(member.guild, "kick", member.id, str(member), actor)
+        except Exception as e:
+            print(f"Kick detection error: {e}")
 
 
 # ---------- Slash commands ----------
@@ -898,6 +941,670 @@ async def dashboard_export(interaction: discord.Interaction, days: int = 30):
         "trend, segments, retention and streaks.",
         days=days, colour=GREEN)
     await interaction.response.send_message(embed=embed, file=file, ephemeral=True)
+
+
+
+# ---------- AutoMod + anti-nuke event handling (v4) ----------
+
+async def _run_automod(message):
+    if not config.AUTOMOD_ENABLED or not message.guild:
+        return
+    member = message.author
+    perms = getattr(member, "guild_permissions", None)
+    if perms is not None and (perms.administrator or perms.manage_messages):
+        return  # mods/admins are exempt from AutoMod
+    now = time.time()
+    key = (str(message.guild.id), str(member.id))
+    recent = [t for t in _recent_messages.get(key, []) if now - t <= 10]
+    recent.append(now)
+    _recent_messages[key] = recent
+    violations = check_message(
+        message.content, recent,
+        {"blocked_words": config.AUTOMOD_BLOCKED_WORDS})
+    if not violations:
+        return
+    kinds = ", ".join(v["kind"] for v in violations)
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+    count = mod_store.warn(str(message.guild.id), str(member.id), str(member),
+                           str(bot.user.id) if bot.user else "automod",
+                           "AutoMod", f"AutoMod: {kinds}")
+    mod_store.log_action(str(message.guild.id), "automod", str(member.id),
+                         str(member), "automod", "AutoMod",
+                         f"{kinds} (warning #{count})")
+    action = escalation_for(count)
+    # AutoMod only ever auto-applies timeouts. Kick/ban are suggested to
+    # mods in the log embed, never applied automatically.
+    if action in ("timeout_10m", "timeout_60m") and hasattr(member, "timeout"):
+        minutes = 10 if action == "timeout_10m" else 60
+        try:
+            await member.timeout(timedelta(minutes=minutes),
+                                 reason=f"AutoMod escalation: {kinds}")
+        except discord.HTTPException:
+            pass
+    embed = _embed(
+        "🤖 AutoMod action",
+        f"**{member}** — message removed ({kinds}).\n"
+        f"Warning **#{count}** · escalation: `{action}`"
+        + ("\n⚠️ Mods: review for kick/ban." if action in ("kick", "ban") else ""),
+        colour=ORANGE, footer_extra="AutoMod")
+    await _post_mod_log(message.guild, embed)
+    try:
+        notice = await message.channel.send(
+            embed=_embed("🤖 Message removed",
+                         f"{member.mention}, your message was removed by AutoMod ({kinds}). "
+                         f"Warning #{count}.",
+                         colour=ORANGE, footer_extra="AutoMod"))
+        await notice.delete(delay=8)
+    except discord.HTTPException:
+        pass
+
+
+async def _audit_actor(guild, action, target_id=None):
+    """Best-effort actor lookup from the audit log. Returns a user or
+    None. None means unknown actor: alert only, punish nobody."""
+    try:
+        async for entry in guild.audit_logs(limit=5, action=action):
+            if target_id is None or str(getattr(entry.target, "id", "")) == str(target_id):
+                return entry.user
+    except (discord.HTTPException, discord.Forbidden):
+        pass
+    return None
+
+
+async def _handle_antinuke(guild, kind, target_id="", target_name="",
+                           actor=None):
+    """Record + evaluate one destructive event. Alert by default;
+    quarantine/ban only if ANTI_NUKE_ACTION explicitly says so, and
+    never for the owner, whitelisted/trusted actors, or unknown actors."""
+    if not config.ANTI_NUKE_ENABLED or guild is None:
+        return
+    try:
+        actor_id = str(actor.id) if actor is not None else ""
+        actor_name = str(actor) if actor is not None else "unknown"
+        result = nuke_store.record_event(
+            str(guild.id), actor_id or "unknown", kind,
+            target_id=str(target_id), target_name=str(target_name),
+            actor_name=actor_name,
+            window_seconds=config.ANTI_NUKE_WINDOW_SECONDS,
+            owner_id=str(guild.owner_id) if guild.owner_id else None,
+            extra_trusted_ids=config.ANTI_NUKE_TRUSTED_IDS)
+        if not result["triggered"]:
+            return
+        mode = config.ANTI_NUKE_ACTION
+        action_taken = "Alert only (default safe mode)"
+        member = guild.get_member(actor.id) if actor is not None else None
+        if actor is None:
+            action_taken = "Unknown actor — alert only, nobody punished"
+        elif mode == "quarantine" and member is not None:
+            try:
+                roles = [r for r in member.roles if r.name != "@everyone"]
+                if roles:
+                    await member.remove_roles(*roles, reason="Anti-nuke quarantine")
+                await member.timeout(timedelta(hours=1), reason="Anti-nuke quarantine")
+                action_taken = "Quarantined: roles stripped + 1h timeout"
+            except discord.HTTPException as e:
+                action_taken = f"Quarantine failed: {e}"
+        elif mode == "ban" and member is not None:
+            try:
+                await member.ban(reason="Anti-nuke trigger")
+                action_taken = "Banned (ANTI_NUKE_ACTION=ban)"
+            except discord.HTTPException as e:
+                action_taken = f"Ban failed: {e}"
+        embed = _embed(
+            "🚨 ANTI-NUKE TRIGGERED",
+            f"**{actor_name}** — {result['reason']}\n"
+            f"Target: **{target_name or target_id or 'unknown'}**\n"
+            f"Action: **{action_taken}**",
+            colour=RED, footer_extra="Anti-nuke")
+        mod_store.log_action(str(guild.id), f"antinuke_{kind}", actor_id,
+                             actor_name, "antinuke", "Anti-nuke",
+                             f"{result['reason']} · {action_taken}")
+        channel = _mod_log_channel(guild)
+        if channel is not None:
+            await channel.send(embed=embed)
+    except Exception as e:
+        print(f"Anti-nuke handler error: {e}")
+
+
+@bot.event
+async def on_guild_channel_delete(channel):
+    if channel.guild:
+        actor = await _audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+        await _handle_antinuke(channel.guild, "channel_delete", channel.id,
+                               getattr(channel, "name", ""), actor)
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    if channel.guild:
+        actor = await _audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+        await _handle_antinuke(channel.guild, "channel_create", channel.id,
+                               getattr(channel, "name", ""), actor)
+
+
+@bot.event
+async def on_guild_role_delete(role):
+    actor = await _audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
+    await _handle_antinuke(role.guild, "role_delete", role.id, role.name, actor)
+
+
+@bot.event
+async def on_guild_role_create(role):
+    actor = await _audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
+    await _handle_antinuke(role.guild, "role_create", role.id, role.name, actor)
+
+
+@bot.event
+async def on_member_ban(guild, user):
+    actor = await _audit_actor(guild, discord.AuditLogAction.ban, user.id)
+    # Ignore bans done by this bot itself (e.g. /ban command) to avoid loops.
+    if actor is not None and bot.user is not None and actor.id == bot.user.id:
+        return
+    await _handle_antinuke(guild, "ban", user.id, str(user), actor)
+
+
+@bot.event
+async def on_webhooks_update(channel):
+    if channel.guild:
+        actor = await _audit_actor(channel.guild, discord.AuditLogAction.webhook_create)
+        await _handle_antinuke(channel.guild, "webhook_create", channel.id,
+                               getattr(channel, "name", ""), actor)
+
+
+
+# ---------- Moderation + anti-nuke (v4) ----------
+
+async def _require_perm(interaction, perm_attr, label) -> bool:
+    perms = interaction.user.guild_permissions if interaction.guild else None
+    if perms is not None and getattr(perms, perm_attr, False):
+        return True
+    await interaction.response.send_message(
+        embed=_empty("🔒 Permission needed",
+                     f"You need the **{label}** permission to use this command."),
+        ephemeral=True)
+    return False
+
+
+def _mod_log_channel(guild):
+    if guild is None:
+        return None
+    if config.MOD_LOG_CHANNEL_ID:
+        try:
+            ch = guild.get_channel(int(config.MOD_LOG_CHANNEL_ID))
+            if ch is not None:
+                return ch
+        except (TypeError, ValueError):
+            pass
+    return discord.utils.get(guild.text_channels, name=config.MOD_LOG_CHANNEL_NAME)
+
+
+async def _post_mod_log(guild, embed):
+    ch = _mod_log_channel(guild)
+    if ch is not None:
+        try:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+
+async def _dm_user(user, embed):
+    try:
+        await user.send(embed=embed)
+    except (discord.HTTPException, discord.Forbidden):
+        pass
+
+
+def _mod_embed(title, target=None, moderator=None, reason=None, colour=ORANGE, extra=None):
+    embed = _embed(title, colour=colour, footer_extra="Moderation")
+    if target is not None:
+        embed.add_field(name="👤 Target", value=f"**{target}**", inline=True)
+    if moderator is not None:
+        embed.add_field(name="🛡️ Moderator", value=f"**{moderator}**", inline=True)
+    if reason:
+        embed.add_field(name="📝 Reason", value=str(reason)[:1000], inline=False)
+    if extra:
+        for name, value in extra:
+            embed.add_field(name=name, value=str(value)[:1000], inline=False)
+    return embed
+
+
+async def _finish_mod(interaction, action, target, target_id, reason, title,
+                      colour=ORANGE, extra=None, dm=True):
+    """Log to DB + mod-log channel, DM target best-effort, reply embed."""
+    mod_store.log_action(str(interaction.guild_id), action, str(target_id),
+                         str(target), str(interaction.user.id),
+                         str(interaction.user), reason or "")
+    embed = _mod_embed(title, target, interaction.user, reason, colour, extra)
+    await _post_mod_log(interaction.guild, embed)
+    if dm and target is not None and hasattr(target, "send"):
+        await _dm_user(target, embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="warn", description="Warn a member (mod only)")
+@app_commands.describe(user="Member to warn", reason="Reason for the warning")
+async def warn_cmd(interaction: discord.Interaction, user: discord.Member, reason: str):
+    if not await _require_mod(interaction):
+        return
+    count = mod_store.warn(str(interaction.guild_id), str(user.id), str(user),
+                           str(interaction.user.id), str(interaction.user), reason)
+    await _finish_mod(
+        interaction, "warn", user, user.id, reason, "⚠️ Warning issued",
+        extra=[("🔢 Total warnings", f"**{count}** — next escalation: `{escalation_for(count)}`")])
+
+
+@bot.tree.command(name="warnings", description="List a member's warnings (mod only)")
+@app_commands.describe(user="Member to check")
+async def warnings_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not await _require_mod(interaction):
+        return
+    rows = mod_store.list_warnings(str(interaction.guild_id), str(user.id), 20)
+    if not rows:
+        await interaction.response.send_message(
+            embed=_embed("✅ No warnings", f"**{user}** has a clean record.",
+                         colour=GREEN, footer_extra="Moderation"), ephemeral=True)
+        return
+    lines = [f"**{i}.** {r['reason'] or 'No reason'} — by {r['moderator_name']} · {r['ts'][:10]}"
+             for i, r in enumerate(rows, start=1)]
+    embed = _embed(f"⚠️ Warnings — {user}",
+                   f"**{len(rows)}** warning(s) · escalation: `{escalation_for(len(rows))}`\n\n"
+                   + "\n".join(lines)[:3500],
+                   colour=ORANGE, footer_extra="Moderation")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="clear_warnings", description="Clear all warnings for a member (mod only)")
+@app_commands.describe(user="Member to clear")
+async def clear_warnings_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not await _require_mod(interaction):
+        return
+    removed = mod_store.clear_warnings(str(interaction.guild_id), str(user.id))
+    await _finish_mod(interaction, "clear_warnings", user, user.id, "",
+                      "🧹 Warnings cleared", colour=GREEN,
+                      extra=[("Removed", f"**{removed}** warning(s)")], dm=False)
+
+
+@bot.tree.command(name="kick", description="Kick a member (Kick Members)")
+@app_commands.describe(user="Member to kick", reason="Reason")
+async def kick_cmd(interaction: discord.Interaction, user: discord.Member, reason: str = "No reason given"):
+    if not await _require_perm(interaction, "kick_members", "Kick Members"):
+        return
+    embed = _mod_embed("👢 Member kicked", user, interaction.user, reason, RED)
+    await _dm_user(user, embed)
+    try:
+        await user.kick(reason=reason)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Kick failed", f"Could not kick **{user}**: {e}"), ephemeral=True)
+        return
+    mod_store.log_action(str(interaction.guild_id), "kick", str(user.id), str(user),
+                         str(interaction.user.id), str(interaction.user), reason)
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="ban", description="Ban a member (Ban Members)")
+@app_commands.describe(user="Member to ban", reason="Reason",
+                       delete_days="Days of messages to delete (0-7)")
+async def ban_cmd(interaction: discord.Interaction, user: discord.Member,
+                  reason: str = "No reason given", delete_days: int = 0):
+    if not await _require_perm(interaction, "ban_members", "Ban Members"):
+        return
+    delete_days = max(0, min(delete_days, 7))
+    embed = _mod_embed("🔨 Member banned", user, interaction.user, reason, RED,
+                       extra=[("🗑️ Message history deleted", f"**{delete_days}** day(s)")])
+    await _dm_user(user, embed)
+    try:
+        await user.ban(reason=reason, delete_message_days=delete_days)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Ban failed", f"Could not ban **{user}**: {e}"), ephemeral=True)
+        return
+    mod_store.log_action(str(interaction.guild_id), "ban", str(user.id), str(user),
+                         str(interaction.user.id), str(interaction.user), reason)
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="unban", description="Unban by user ID (Ban Members)")
+@app_commands.describe(user_id="Discord user ID to unban", reason="Reason")
+async def unban_cmd(interaction: discord.Interaction, user_id: str, reason: str = "No reason given"):
+    if not await _require_perm(interaction, "ban_members", "Ban Members"):
+        return
+    try:
+        user = await bot.fetch_user(int(user_id))
+        await interaction.guild.unban(user, reason=reason)
+    except (ValueError, discord.HTTPException) as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Unban failed", f"Could not unban `{user_id}`: {e}"), ephemeral=True)
+        return
+    await _finish_mod(interaction, "unban", user, user.id, reason,
+                      "🔓 Member unbanned", colour=GREEN, dm=False)
+
+
+@bot.tree.command(name="timeout", description="Timeout a member (Moderate Members)")
+@app_commands.describe(user="Member to timeout", minutes="Timeout length in minutes (max 40320)",
+                       reason="Reason")
+async def timeout_cmd(interaction: discord.Interaction, user: discord.Member,
+                      minutes: int, reason: str = "No reason given"):
+    if not await _require_perm(interaction, "moderate_members", "Moderate Members"):
+        return
+    minutes = max(1, min(minutes, 40320))
+    try:
+        await user.timeout(timedelta(minutes=minutes), reason=reason)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Timeout failed", f"Could not timeout **{user}**: {e}"), ephemeral=True)
+        return
+    await _finish_mod(interaction, "timeout", user, user.id, reason,
+                      "⏳ Member timed out",
+                      extra=[("Duration", f"**{minutes}** minute(s)")])
+
+
+@bot.tree.command(name="untimeout", description="Remove a member's timeout (Moderate Members)")
+@app_commands.describe(user="Member to untimeout")
+async def untimeout_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not await _require_perm(interaction, "moderate_members", "Moderate Members"):
+        return
+    try:
+        await user.timeout(None)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Untimeout failed", f"Could not untimeout **{user}**: {e}"), ephemeral=True)
+        return
+    await _finish_mod(interaction, "untimeout", user, user.id, "",
+                      "✅ Timeout removed", colour=GREEN)
+
+
+@bot.tree.command(name="purge", description="Bulk-delete recent messages (Manage Messages, max 100)")
+@app_commands.describe(amount="Messages to delete (1-100)")
+async def purge_cmd(interaction: discord.Interaction, amount: int):
+    if not await _require_mod(interaction):
+        return
+    amount = max(1, min(amount, 100))
+    await interaction.response.defer(ephemeral=True)
+    try:
+        deleted = await interaction.channel.purge(limit=amount)
+    except discord.HTTPException as e:
+        await interaction.followup.send(
+            embed=_empty("⚠️ Purge failed", str(e)), ephemeral=True)
+        return
+    mod_store.log_action(str(interaction.guild_id), "purge",
+                         str(interaction.channel_id),
+                         f"#{getattr(interaction.channel, 'name', 'channel')}",
+                         str(interaction.user.id), str(interaction.user),
+                         f"{len(deleted)} messages")
+    embed = _embed("🧹 Messages purged",
+                   f"Deleted **{len(deleted)}** message(s) in {interaction.channel.mention}.",
+                   colour=GREEN, footer_extra="Moderation")
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="slowmode", description="Set channel slowmode seconds, 0 = off (Manage Channels)")
+@app_commands.describe(seconds="Slowmode seconds (0-21600)")
+async def slowmode_cmd(interaction: discord.Interaction, seconds: int):
+    if not await _require_perm(interaction, "manage_channels", "Manage Channels"):
+        return
+    seconds = max(0, min(seconds, 21600))
+    try:
+        await interaction.channel.edit(slowmode_delay=seconds)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Slowmode failed", str(e)), ephemeral=True)
+        return
+    await _finish_mod(interaction, "slowmode", interaction.channel,
+                      interaction.channel_id, f"{seconds}s",
+                      "🐌 Slowmode updated", colour=BLURPLE, dm=False,
+                      extra=[("Slowmode", f"**{seconds}** second(s)" if seconds else "**Off**")])
+
+
+async def _set_channel_lock(interaction, locked: bool):
+    everyone = interaction.guild.default_role
+    overwrite = interaction.channel.overwrites_for(everyone)
+    overwrite.send_messages = False if locked else None
+    await interaction.channel.set_permissions(everyone, overwrite=overwrite)
+
+
+@bot.tree.command(name="lock", description="Lock this channel for @everyone (Manage Channels)")
+async def lock_cmd(interaction: discord.Interaction):
+    if not await _require_perm(interaction, "manage_channels", "Manage Channels"):
+        return
+    try:
+        await _set_channel_lock(interaction, True)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Lock failed", str(e)), ephemeral=True)
+        return
+    await _finish_mod(interaction, "lock", interaction.channel,
+                      interaction.channel_id, "", "🔒 Channel locked",
+                      colour=RED, dm=False)
+
+
+@bot.tree.command(name="unlock", description="Unlock this channel for @everyone (Manage Channels)")
+async def unlock_cmd(interaction: discord.Interaction):
+    if not await _require_perm(interaction, "manage_channels", "Manage Channels"):
+        return
+    try:
+        await _set_channel_lock(interaction, False)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(
+            embed=_empty("⚠️ Unlock failed", str(e)), ephemeral=True)
+        return
+    await _finish_mod(interaction, "unlock", interaction.channel,
+                      interaction.channel_id, "", "🔓 Channel unlocked",
+                      colour=GREEN, dm=False)
+
+
+@bot.tree.command(name="modlog", description="Recent moderation actions (mod only)")
+@app_commands.describe(limit="How many actions to show (max 25)")
+async def modlog_cmd(interaction: discord.Interaction, limit: int = 15):
+    if not await _require_mod(interaction):
+        return
+    rows = mod_store.list_mod_actions(str(interaction.guild_id),
+                                      max(1, min(limit, 25)))
+    if not rows:
+        await interaction.response.send_message(
+            embed=_embed("📋 Mod log", "No moderation actions logged yet.",
+                         footer_extra="Moderation"), ephemeral=True)
+        return
+    icons = {"warn": "⚠️", "kick": "👢", "ban": "🔨", "unban": "🔓",
+             "timeout": "⏳", "untimeout": "✅", "purge": "🧹",
+             "automod": "🤖", "lock": "🔒", "unlock": "🔓",
+             "lockdown": "🚨", "unlockdown": "✅"}
+    lines = [f"{icons.get(r['action'], '•')} **{r['action']}** — {r['target_name'] or r['target_id']}"
+             f" by {r['moderator_name']}" + (f" · {r['reason']}" if r["reason"] else "")
+             + f" · {r['ts'][:10]}" for r in rows]
+    embed = _embed("📋 Mod log — recent actions", "\n".join(lines)[:3800],
+                   footer_extra="Moderation")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# ---------- Anti-nuke commands ----------
+
+async def _require_admin(interaction) -> bool:
+    perms = interaction.user.guild_permissions if interaction.guild else None
+    if perms is not None and (perms.administrator or perms.manage_guild):
+        return True
+    await interaction.response.send_message(
+        embed=_empty("🔒 Admins only",
+                     "You need **Administrator** or **Manage Server** to use this command."),
+        ephemeral=True)
+    return False
+
+
+@bot.tree.command(name="antinuke_status", description="Anti-nuke status, thresholds and recent events")
+async def antinuke_status_cmd(interaction: discord.Interaction):
+    guild_id = str(interaction.guild_id)
+    whitelist = nuke_store.whitelist_list(guild_id)
+    recent = nuke_store.recent_events(guild_id, 5)
+    embed = _embed(
+        "🛡️ Anti-nuke status",
+        f"**{'Enabled' if config.ANTI_NUKE_ENABLED else 'Disabled'}** · "
+        f"action mode: **`{config.ANTI_NUKE_ACTION}`**"
+        + (" (alert only — nobody is auto-punished)" if config.ANTI_NUKE_ACTION == "alert" else "")
+        + f"\nWindow: **{config.ANTI_NUKE_WINDOW_SECONDS}s** · "
+        f"whitelisted: **{len(whitelist)}** + {len(config.ANTI_NUKE_TRUSTED_IDS)} trusted ID(s) in config",
+        colour=GREEN if config.ANTI_NUKE_ENABLED else RED,
+        footer_extra="Anti-nuke")
+    embed.add_field(
+        name="🎚️ Thresholds (events per window)",
+        value="\n".join(f"`{k}` — **{v}**" for k, v in DEFAULT_THRESHOLDS.items()),
+        inline=False)
+    if recent:
+        embed.add_field(
+            name="🕒 Recent events",
+            value="\n".join(
+                f"{'🚨' if e['triggered'] else '•'} `{e['kind']}` by "
+                f"{e['actor_name'] or e['actor_id'] or 'unknown'} · {e['ts'][:16].replace('T', ' ')}"
+                for e in recent)[:1000],
+            inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="antinuke_whitelist_add", description="Whitelist a trusted user from anti-nuke (admin)")
+@app_commands.describe(user="Trusted user who should never trigger anti-nuke")
+async def antinuke_whitelist_add_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not await _require_admin(interaction):
+        return
+    nuke_store.whitelist_add(str(interaction.guild_id), str(user.id), str(user),
+                             str(interaction.user.id))
+    mod_store.log_action(str(interaction.guild_id), "antinuke_whitelist_add",
+                         str(user.id), str(user), str(interaction.user.id),
+                         str(interaction.user), "")
+    embed = _embed("🛡️ Whitelisted", f"**{user}** will never trigger anti-nuke.",
+                   colour=GREEN, footer_extra="Anti-nuke")
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="antinuke_whitelist_remove", description="Remove a user from the anti-nuke whitelist (admin)")
+@app_commands.describe(user="User to remove from the whitelist")
+async def antinuke_whitelist_remove_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not await _require_admin(interaction):
+        return
+    removed = nuke_store.whitelist_remove(str(interaction.guild_id), str(user.id))
+    mod_store.log_action(str(interaction.guild_id), "antinuke_whitelist_remove",
+                         str(user.id), str(user), str(interaction.user.id),
+                         str(interaction.user), "")
+    embed = _embed("🛡️ Whitelist updated",
+                   f"**{user}** {'removed from' if removed else 'was not on'} the anti-nuke whitelist.",
+                   colour=ORANGE if removed else BLURPLE, footer_extra="Anti-nuke")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="antinuke_whitelist", description="List anti-nuke whitelisted users (admin)")
+async def antinuke_whitelist_cmd(interaction: discord.Interaction):
+    if not await _require_admin(interaction):
+        return
+    rows = nuke_store.whitelist_list(str(interaction.guild_id))
+    trusted = config.ANTI_NUKE_TRUSTED_IDS
+    lines = [f"• **{r['username'] or r['user_id']}** (`{r['user_id']}`)" for r in rows]
+    lines += [f"• `{uid}` (trusted ID in config)" for uid in trusted]
+    embed = _embed("🛡️ Anti-nuke whitelist",
+                   "\n".join(lines) if lines else "Nobody is whitelisted yet. "
+                   "The server owner is always exempt. Add trusted admins with "
+                   "`/antinuke_whitelist_add`.",
+                   footer_extra="Anti-nuke")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def _set_lockdown(interaction, locked: bool):
+    everyone = interaction.guild.default_role
+    changed, failed = 0, 0
+    for channel in interaction.guild.text_channels:
+        try:
+            overwrite = channel.overwrites_for(everyone)
+            overwrite.send_messages = False if locked else None
+            await channel.set_permissions(everyone, overwrite=overwrite)
+            changed += 1
+        except discord.HTTPException:
+            failed += 1
+    return changed, failed
+
+
+@bot.tree.command(name="lockdown", description="Lock ALL text channels for @everyone (Administrator)")
+async def lockdown_cmd(interaction: discord.Interaction):
+    perms = interaction.user.guild_permissions if interaction.guild else None
+    if not perms or not perms.administrator:
+        await interaction.response.send_message(
+            embed=_empty("🔒 Administrators only",
+                         "You need **Administrator** to start a lockdown."),
+            ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    changed, failed = await _set_lockdown(interaction, True)
+    mod_store.log_action(str(interaction.guild_id), "lockdown", "", "all channels",
+                         str(interaction.user.id), str(interaction.user),
+                         f"{changed} locked, {failed} failed")
+    embed = _embed("🚨 Server lockdown",
+                   f"Locked **{changed}** text channel(s) for @everyone"
+                   + (f" · {failed} could not be changed" if failed else "")
+                   + ".\nRun `/unlockdown` to restore.",
+                   colour=RED, footer_extra="Anti-nuke")
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="unlockdown", description="Unlock all text channels after a lockdown (Administrator)")
+async def unlockdown_cmd(interaction: discord.Interaction):
+    perms = interaction.user.guild_permissions if interaction.guild else None
+    if not perms or not perms.administrator:
+        await interaction.response.send_message(
+            embed=_empty("🔒 Administrators only",
+                         "You need **Administrator** to end a lockdown."),
+            ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    changed, failed = await _set_lockdown(interaction, False)
+    mod_store.log_action(str(interaction.guild_id), "unlockdown", "", "all channels",
+                         str(interaction.user.id), str(interaction.user),
+                         f"{changed} unlocked, {failed} failed")
+    embed = _embed("✅ Lockdown lifted",
+                   f"Unlocked **{changed}** text channel(s) for @everyone"
+                   + (f" · {failed} could not be changed" if failed else "") + ".",
+                   colour=GREEN, footer_extra="Anti-nuke")
+    await _post_mod_log(interaction.guild, embed)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="antinuke_test", description="Simulate anti-nuke thresholds — harms nobody (admin)")
+async def antinuke_test_cmd(interaction: discord.Interaction):
+    if not await _require_admin(interaction):
+        return
+    guild_id = str(interaction.guild_id)
+    lines = []
+    for kind in DEFAULT_THRESHOLDS:
+        result = nuke_store.evaluate(
+            guild_id, str(interaction.user.id), kind,
+            window_seconds=config.ANTI_NUKE_WINDOW_SECONDS,
+            whitelist=config.ANTI_NUKE_TRUSTED_IDS,
+            owner_id=str(interaction.guild.owner_id) if interaction.guild else None)
+        lines.append(f"`{kind}` — threshold **{result['threshold']}**/"
+                     f"{config.ANTI_NUKE_WINDOW_SECONDS}s · you are at "
+                     f"**{result['count'] - 1}** recent event(s)"
+                     + (" · **exempt**" if result["exempt"] else ""))
+    embed = _embed(
+        "🧪 Anti-nuke test (simulation only)",
+        "Nothing was deleted, kicked or banned. One more event of a kind "
+        "triggers when its count reaches the threshold:\n\n" + "\n".join(lines)
+        + f"\n\nAction mode: **`{config.ANTI_NUKE_ACTION}`**"
+        + (" — alert embed only, nobody is auto-punished."
+           if config.ANTI_NUKE_ACTION == "alert" else
+           " — this mode WILL punish a non-exempt actor. Test on a test server first."),
+        colour=BLURPLE, footer_extra="Anti-nuke")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+
+@bot.event
+async def on_guild_role_update(before, after):
+    if before.permissions != after.permissions:
+        actor = await _audit_actor(after.guild, discord.AuditLogAction.role_update, after.id)
+        await _handle_antinuke(after.guild, "permission_change", after.id, after.name, actor)
 
 
 if __name__ == "__main__":

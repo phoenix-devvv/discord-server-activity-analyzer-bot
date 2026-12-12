@@ -27,3 +27,30 @@ REPORT_CHANNEL_ID = os.getenv("REPORT_CHANNEL_ID", "").strip() or None
 
 # How many rows /top and /channels show by default.
 LEADERBOARD_SIZE = int(os.getenv("LEADERBOARD_SIZE", "10"))
+
+# ---------- Moderation + anti-nuke (v4, safe defaults) ----------
+
+def _bool_env(name, default=True):
+    return os.getenv(name, "true" if default else "false").strip().lower() in ("1", "true", "yes", "on")
+
+def _list_env(name):
+    return [x.strip() for x in os.getenv(name, "").split(",") if x.strip()]
+
+# Channel for mod-log / anti-nuke alert embeds (name or ID).
+MOD_LOG_CHANNEL_NAME = os.getenv("MOD_LOG_CHANNEL_NAME", "mod-log")
+MOD_LOG_CHANNEL_ID = os.getenv("MOD_LOG_CHANNEL_ID", "").strip() or None
+
+# AutoMod: on by default for spam/invites/mentions/caps.
+# Blocked words are empty by default - add your own comma list in .env.
+AUTOMOD_ENABLED = _bool_env("AUTOMOD_ENABLED", True)
+AUTOMOD_BLOCKED_WORDS = _list_env("AUTOMOD_BLOCKED_WORDS")
+
+# Anti-nuke: on by default, but action mode is ALERT ONLY by default.
+# Set ANTI_NUKE_ACTION=quarantine or ban only if you understand the risk.
+ANTI_NUKE_ENABLED = _bool_env("ANTI_NUKE_ENABLED", True)
+ANTI_NUKE_ACTION = os.getenv("ANTI_NUKE_ACTION", "alert").strip().lower()
+if ANTI_NUKE_ACTION not in ("alert", "quarantine", "ban"):
+    ANTI_NUKE_ACTION = "alert"
+ANTI_NUKE_WINDOW_SECONDS = int(os.getenv("ANTI_NUKE_WINDOW_SECONDS", "60"))
+# Extra trusted user IDs that never trigger anti-nuke (comma list).
+ANTI_NUKE_TRUSTED_IDS = _list_env("ANTI_NUKE_TRUSTED_IDS")
